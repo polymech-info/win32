@@ -1,4 +1,5 @@
 #include "app_use.hpp"
+#include "process/process_helpers.hpp"
 #include "win/context/context_store.hpp"
 
 #include <algorithm>
@@ -19,16 +20,6 @@ std::string winerr(const char* what) {
     std::ostringstream oss;
     oss << what << " failed: " << ::GetLastError();
     return oss.str();
-}
-
-std::wstring quote_arg(const std::wstring& s) {
-    std::wstring out = L"\"";
-    for (wchar_t c : s) {
-        if (c == L'"') out += L'\\';
-        out += c;
-    }
-    out += L'"';
-    return out;
 }
 
 struct FindPidWindowCtx {
@@ -276,7 +267,7 @@ bool open_app(const LaunchOptions& opts, LaunchResult& out, std::string& err) {
         err = "--exe is required";
         return false;
     }
-    std::wstring cmd = quote_arg(opts.exe);
+    std::wstring cmd = media::process::quote_process_arg(opts.exe);
     if (!opts.args.empty()) {
         cmd += L" ";
         cmd += opts.args;

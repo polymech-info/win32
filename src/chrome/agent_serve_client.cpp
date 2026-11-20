@@ -6,6 +6,7 @@
 #include "core/app_storage.hpp"
 #include "audio/session/audio_events.hpp"
 #include "pm_branding_config.hpp"
+#include "constants_server.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #  define WIN32_LEAN_AND_MEAN
@@ -35,7 +36,6 @@ namespace {
 std::wstring chrome_work_dir();
 std::string utf8_from_wide(const std::wstring& text);
 
-constexpr int k_base_port = 8090;
 constexpr int k_port_tries = 5;
 constexpr DWORD k_idle_ms = 60 * 1000;
 
@@ -737,7 +737,7 @@ bool ensure_agent(std::string& err)
         return true;
     }
     for (int i = 0; i < k_port_tries; ++i) {
-        const int port = k_base_port + i;
+        const int port = pm::agent_http_port() + i;
         if (!probe_ready(port))
             continue;
         push_debug("reusing llm agent on port " + std::to_string(port), "trace", true);
@@ -758,7 +758,7 @@ bool ensure_agent(std::string& err)
         return false;
     }
     for (int i = 0; i < k_port_tries; ++i) {
-        const int port = k_base_port + i;
+        const int port = pm::agent_http_port() + i;
         if (spawn_on_port(exe, port)) {
             attach_providers(port);
             publish_chrome_agent_status("connected");
