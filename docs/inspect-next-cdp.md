@@ -100,7 +100,7 @@ So: **some registered native process is mandatory** if Tanit (outside) drives an
 **Registry / manifest (one-time setup):** Chrome looks up  
 `HKCU\Software\Google\Chrome\NativeMessagingHosts\com.polymech.tanit.chrome`  
 → JSON file pointing at `tanit-chrome-host.exe` and allowing extension ID  
-`bhpeejlpjkdlbibojmbdhdcondflmban`. Template: `apps/tanit-chrome/native/com.polymech.tanit.chrome.json`.
+`hophhmifpnfjlknfgofjpbpgmahkhmhh`. Template: `apps/tanit-chrome/native/com.polymech.tanit.chrome.json`.
 
 Without that registration, the extension still loads but `getStatus.nativeHost` stays `"disconnected"` and Tanit’s pipe calls fail.
 
@@ -306,7 +306,7 @@ The host is intentionally dumb — validate/framing/relay only, no DOM logic.
 
 **Unpacked output:** `dist/extension/tanit-chrome/`  
 **Source:** `apps/tanit-chrome/`  
-**Stable extension ID:** `bhpeejlpjkdlbibojmbdhdcondflmban` (via committed `manifest.key`)
+**Stable extension ID:** `hophhmifpnfjlknfgofjpbpgmahkhmhh` (via committed `manifest.key`)
 
 Contains today:
 

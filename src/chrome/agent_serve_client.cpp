@@ -11,16 +11,22 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #  define WIN32_LEAN_AND_MEAN
 #endif
+#include <winsock2.h>
 #include <windows.h>
+#include <bcrypt.h>
+#include <iphlpapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <winhttp.h>
+#include "agent_connection.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cwchar>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -40,9 +46,11 @@ constexpr int k_port_tries = 5;
 constexpr DWORD k_idle_ms = 60 * 1000;
 
 struct AgentProcess {
+    std::mutex lifecycle;
     std::mutex mu;
     HANDLE process = nullptr;
-    bool owned = false;
+    bool external = false;
+    std::wstring bearer;
     int port = 0;
     ULONGLONG activity = 0;
     int inflight = 0;
@@ -206,12 +214,46 @@ bool read_http(HINTERNET request, std::string& body, const std::function<void(st
     }
 }
 
+// A successful /ready on a shared port says nothing about who owns the listener.
+DWORD listener_pid(int port)
+{
+    DWORD bytes = 0;
+    if (::GetExtendedTcpTable(nullptr, &bytes, FALSE, AF_INET,
+                                      TCP_TABLE_OWNER_PID_LISTENER, 0) != ERROR_INSUFFICIENT_BUFFER)
+        return 0;
+    std::vector<BYTE> buffer(bytes);
+    if (::GetExtendedTcpTable(buffer.data(), &bytes, FALSE, AF_INET,
+                              TCP_TABLE_OWNER_PID_LISTENER, 0) != NO_ERROR)
+        return 0;
+    const auto* table = reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(buffer.data());
+    for (DWORD i = 0; i < table->dwNumEntries; ++i) {
+        const auto& row = table->table[i];
+        if (row.dwLocalAddr == htonl(INADDR_LOOPBACK) && row.dwLocalPort == htons(static_cast<u_short>(port)))
+            return row.dwOwningPid;
+    }
+    return 0;
+}
+
 HttpReply http_exchange(int port, const wchar_t* method, const wchar_t* path,
                         const std::string& payload, bool stream,
                         const std::function<void(std::string_view)>& on_chunk,
                         HINTERNET* hold = nullptr)
 {
     HttpReply reply;
+    std::wstring headers;
+    {
+        std::lock_guard lock(g_agent.mu);
+        if (!g_agent.process || port != g_agent.port || g_agent.bearer.empty()
+            || ::WaitForSingleObject(g_agent.process, 0) != WAIT_TIMEOUT
+            || listener_pid(port) != ::GetProcessId(g_agent.process)) {
+            reply.error = "agent listener no longer matches the connected process";
+            return reply;
+        }
+        if (std::wstring_view(path) != L"/ready" && std::wstring_view(path) != L"/health")
+            headers = L"Authorization: Bearer " + g_agent.bearer + L"\r\n";
+    }
+    if (!payload.empty())
+        headers += L"Content-Type: application/json\r\n";
     HINTERNET session = ::WinHttpOpen(L"tanit-chrome-host",
                                       WINHTTP_ACCESS_TYPE_NO_PROXY,
                                       WINHTTP_NO_PROXY_NAME,
@@ -236,6 +278,14 @@ HttpReply http_exchange(int port, const wchar_t* method, const wchar_t* path,
         reply.error = "winhttp request failed";
         return reply;
     }
+    DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    if (!::WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy))) {
+        ::WinHttpCloseHandle(request);
+        ::WinHttpCloseHandle(connect);
+        ::WinHttpCloseHandle(session);
+        reply.error = "cannot disable agent HTTP redirects";
+        return reply;
+    }
     if (hold || stream) {
         std::lock_guard lock(g_agent.mu);
         if (hold)
@@ -243,15 +293,14 @@ HttpReply http_exchange(int port, const wchar_t* method, const wchar_t* path,
         else
             g_agent.stream_request = request;
     }
-    const wchar_t* headers = payload.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS
-                                             : L"Content-Type: application/json\r\n";
-    const DWORD header_len = payload.empty() ? 0 : static_cast<DWORD>(-1);
     LPVOID body = payload.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<char*>(payload.data());
     const DWORD body_len = static_cast<DWORD>(payload.size());
-    const BOOL sent = ::WinHttpSendRequest(request, headers, header_len, body, body_len, body_len, 0)
+    const BOOL sent = ::WinHttpSendRequest(request, headers.empty() ? nullptr : headers.c_str(),
+                                          static_cast<DWORD>(headers.size()), body, body_len, body_len, 0)
         && ::WinHttpReceiveResponse(request, nullptr);
     if (!sent) {
-        reply.error = g_agent.cancel.load() ? "cancelled" : "agent request failed";
+        const auto code = ::GetLastError();
+        reply.error = stream && g_agent.cancel.load() ? "cancelled" : "agent WinHTTP error " + std::to_string(code);
     } else {
         DWORD status = 0;
         DWORD status_len = sizeof(status);
@@ -260,7 +309,13 @@ HttpReply http_exchange(int port, const wchar_t* method, const wchar_t* path,
                               WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_len,
                               WINHTTP_NO_HEADER_INDEX);
         reply.status = static_cast<int>(status);
-        if (!read_http(request, reply.body, on_chunk, stream && hold == nullptr) && reply.error.empty())
+        if (status != 200) {
+            const std::wstring_view route(path);
+            reply.error = "agent HTTP " + std::to_string(status) + " "
+                + utf8_from_wide(std::wstring(route.substr(0, route.find(L'?'))));
+            if (status == 401) reply.error += ": authentication required";
+            if (status == 403) reply.error += ": access denied";
+        } else if (!read_http(request, reply.body, on_chunk, stream && hold == nullptr) && reply.error.empty())
             reply.error = (stream && g_agent.cancel.load()) ? "cancelled" : "agent response truncated";
     }
     bool close_request = true;
@@ -565,21 +620,75 @@ std::wstring find_tanit_cli()
     return {};
 }
 
-void close_owned_locked()
+void disconnect_locked()
 {
-    if (!g_agent.owned || !g_agent.process)
+    if (!g_agent.process)
         return;
-    ::TerminateProcess(g_agent.process, 0);
-    ::WaitForSingleObject(g_agent.process, 2000);
+    if (!g_agent.external) {
+        ::TerminateProcess(g_agent.process, 0);
+        ::WaitForSingleObject(g_agent.process, 2000);
+    }
     ::CloseHandle(g_agent.process);
     g_agent.process = nullptr;
-    g_agent.owned = false;
+    g_agent.external = false;
+    SecureZeroMemory(g_agent.bearer.data(), g_agent.bearer.size() * sizeof(wchar_t));
+    g_agent.bearer.clear();
     g_agent.port = 0;
     g_agent.inflight = 0;
 }
 
+std::wstring agent_bearer()
+{
+    BYTE bytes[32];
+    if (::BCryptGenRandom(nullptr, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
+        return {};
+    constexpr wchar_t hex[] = L"0123456789abcdef";
+    std::wstring key;
+    key.reserve(sizeof(bytes) * 2);
+    for (const auto byte : bytes) {
+        key += hex[byte >> 4];
+        key += hex[byte & 15];
+    }
+    return key;
+}
+
+// Build a private CreateProcess environment, never mutate Chrome's host environment
+// or include the bearer in a command line. Ignore inherited LAN and serve settings.
+std::vector<wchar_t> agent_environment(const std::wstring& bearer)
+{
+    std::unique_ptr<wchar_t, decltype(&::FreeEnvironmentStringsW)> inherited(
+        ::GetEnvironmentStringsW(), &::FreeEnvironmentStringsW);
+    if (!inherited) return {};
+    std::vector<std::wstring> entries;
+    for (auto p = inherited.get(); *p; p += std::wcslen(p) + 1) {
+        const std::wstring_view entry(p);
+        const std::wstring name(entry.substr(0, entry.find(L'=')));
+        if (_wcsicmp(name.c_str(), L"TANIT_SERVE_API_KEY") == 0
+            || _wcsicmp(name.c_str(), L"TANIT_SERVE_KEY_ONCE") == 0
+            || _wcsicmp(name.c_str(), L"TANIT_SERVE_LAN") == 0)
+            continue;
+        entries.emplace_back(entry);
+    }
+    entries.emplace_back(L"TANIT_SERVE_API_KEY=" + bearer);
+    entries.emplace_back(L"TANIT_SERVE_KEY_ONCE=1");
+    std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) {
+        return _wcsicmp(a.c_str(), b.c_str()) < 0;
+    });
+    std::vector<wchar_t> block;
+    for (const auto& entry : entries) {
+        block.insert(block.end(), entry.begin(), entry.end());
+        block.push_back(L'\0');
+    }
+    block.push_back(L'\0');
+    return block;
+}
+
 bool spawn_on_port(const std::wstring& exe, int port)
 {
+    auto bearer = agent_bearer();
+    if (bearer.empty()) return false;
+    auto environment = agent_environment(bearer);
+    if (environment.empty()) return false;
     std::wstring cmd = L"\"" + exe + L"\" --no-gui --log-level trace llm agent --serve --host 127.0.0.1 --port "
         + std::to_wstring(port) + L" --consent-ui stream";
     std::vector<wchar_t> mutable_cmd(cmd.begin(), cmd.end());
@@ -620,7 +729,7 @@ bool spawn_on_port(const std::wstring& exe, int port)
     const std::wstring work = chrome_work_dir();
     const BOOL created = attrs_ok && ::CreateProcessW(
         nullptr, mutable_cmd.data(), nullptr, nullptr, TRUE,
-        CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr,
+        CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT, environment.data(),
         work.empty() ? nullptr : work.c_str(),
         &si.StartupInfo, &pi);
     if (list_inited)
@@ -645,9 +754,9 @@ bool spawn_on_port(const std::wstring& exe, int port)
     ::CloseHandle(pi.hThread);
     {
         std::lock_guard lock(g_agent.mu);
-        close_owned_locked();
+        disconnect_locked();
         g_agent.process = pi.hProcess;
-        g_agent.owned = true;
+        g_agent.bearer = std::move(bearer);
         g_agent.port = port;
         g_agent.activity = ::GetTickCount64();
     }
@@ -693,84 +802,175 @@ void attach_host_tool_provider(int port)
         {"id", narrow(wide.substr(0, eq))},
         {"url", narrow(wide.substr(eq + 1))},
     };
-    (void)http_exchange(port, L"POST", L"/v1/host-tool-providers", body.dump(), false, {});
+    const auto reply = http_exchange(port, L"POST", L"/v1/host-tool-providers", body.dump(), false, {});
+    if (!reply.error.empty())
+        push_debug("optional provider: " + reply.error, "warn", true);
 }
 
-void attach_providers(int port)
+bool attach_providers(int port, std::string& err)
 {
-    attach_host_tool_provider(port);
     const std::string url = chrome_tool_provider_url();
     if (url.empty()) {
-        push_debug("chrome browser tools did not bind");
-        return;
+        err = "chrome browser tools did not bind";
+        return false;
     }
     const nlohmann::json body = {
         {"id", "chrome"},
         {"url", url},
         {"token", chrome_tool_session_token()},
     };
-    (void)http_exchange(port, L"POST", L"/v1/host-tool-providers", body.dump(), false, {});
+    const auto reply = http_exchange(port, L"POST", L"/v1/host-tool-providers", body.dump(), false, {});
+    const auto result = nlohmann::json::parse(reply.body, nullptr, false);
+    if (reply.status != 200 || !reply.error.empty() || !result.is_object()
+        || !result.contains("ok") || result["ok"] != true) {
+        err = reply.error.empty() ? "agent did not register Chrome tools" : reply.error;
+        return false;
+    }
     const auto qmark = url.find('?');
     push_debug("chrome browser tools " + (qmark == std::string::npos ? url : url.substr(0, qmark)));
+    return true;
 }
 
 void ensure_chat_events_pump();
 void stop_chat_events_pump();
 void note_chat_sender(const std::string& sender, std::uint64_t after);
 
+// Caller holds lifecycle. Never send a saved key to an arbitrary loopback listener.
+bool connect_existing(const connection::Settings& settings, std::string& error)
+{
+    const DWORD pid = listener_pid(settings.port);
+    using Process = std::unique_ptr<void, decltype(&::CloseHandle)>;
+    Process process(pid ? ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid)
+                        : nullptr, &::CloseHandle);
+    if (!process) {
+        error = "No accessible Tanit agent at " + settings.url() + ". Start the local server first.";
+        return false;
+    }
+    std::wstring image(32768, L'\0');
+    DWORD size = static_cast<DWORD>(image.size());
+    std::error_code ec;
+    if (!::QueryFullProcessImageNameW(process.get(), 0, image.data(), &size)
+        || !std::filesystem::equivalent(image.substr(0, size), settings.executable, ec)) {
+        error = "The listener does not match the selected Tanit CLI. Check the CLI folder and port.";
+        return false;
+    }
+    {
+        std::lock_guard lock(g_agent.mu);
+        g_agent.process = process.release();
+        g_agent.external = true;
+        g_agent.port = settings.port;
+        g_agent.bearer.assign(settings.key.begin(), settings.key.end());
+    }
+    const auto health = http_exchange(settings.port, L"GET", L"/health", {}, false, {});
+    const auto info = nlohmann::json::parse(health.body, nullptr, false);
+    if (health.status == 200 && info.is_object() && info.contains("service")
+        && info["service"] == "tanit-llm-agent" && info.contains("auth_required") && info["auth_required"] == true) {
+        // Discovery is public. Check the key on a read-only local-admin route.
+        const auto reply = http_exchange(settings.port, L"GET", L"/v1/host-tool-providers", {}, false, {});
+        if (reply.status == 200 && reply.error.empty()) return true;
+        error = reply.error.empty() ? "The local agent did not accept the server key." : reply.error;
+    } else {
+        error = "Expected a Tanit agent with a serve API key. Check the server port and authentication.";
+    }
+    std::lock_guard lock(g_agent.mu);
+    disconnect_locked();
+    return false;
+}
+
+nlohmann::json server_options(const nlohmann::json& message, bool save)
+{
+    std::lock_guard lifecycle(g_agent.lifecycle);
+    const auto fail = [&](const std::string& error) {
+        return with_request({{"kind", "serverOptions"}, {"ok", false}, {"error", error}}, message);
+    };
+    std::string error;
+    connection::Settings settings;
+    if (!save) {
+        settings = connection::read(error);
+        if (!error.empty()) return fail(error);
+    } else {
+        {
+            std::lock_guard lock(g_agent.mu);
+            if (g_agent.process || g_agent.inflight)
+                return fail("Close the Tanit side panel before changing servers.");
+        }
+        const auto mode = message.find("mode");
+        if (mode == message.end() || (*mode != "automatic" && *mode != "existing"))
+            return fail("Select a connection mode.");
+        if (*mode == "existing") {
+            if (!message.contains("url") || !message["url"].is_string()
+                || !message.contains("key") || !message["key"].is_string())
+                return fail("Enter the local agent URL and serve API key.");
+            settings.port = connection::local_port(message["url"].get_ref<const std::string&>());
+            if (!settings.port) return fail("Use http://127.0.0.1:port or http://localhost:port.");
+            settings.key = message["key"].get<std::string>();
+            if (!connection::valid_key(settings.key)) return fail("Enter a valid serve API key without spaces.");
+            settings.executable = find_tanit_cli();
+            if (settings.executable.empty()) return fail("Select the running Tanit CLI folder first.");
+            if (!connect_existing(settings, error)) return fail(error);
+            std::lock_guard lock(g_agent.mu);
+            disconnect_locked();
+        }
+        if (!connection::save(settings)) return fail("Could not update Windows Credential Manager.");
+    }
+    return with_request({{"kind", "serverOptions"}, {"ok", true}, {"url", settings.url()}}, message);
+}
+
 bool ensure_agent(std::string& err)
 {
+    // Catalog, events and chat can all arrive together when the panel opens.
+    std::lock_guard lifecycle(g_agent.lifecycle);
     touch_activity();
     int existing = 0;
     {
         std::lock_guard lock(g_agent.mu);
         if (g_agent.process && ::WaitForSingleObject(g_agent.process, 0) != WAIT_TIMEOUT)
-            close_owned_locked();
-        if (g_agent.port != 0 && (!g_agent.owned || g_agent.process))
+            disconnect_locked();
+        if (g_agent.process)
             existing = g_agent.port;
     }
-    if (existing != 0 && probe_ready(existing)) {
-        push_debug("reusing llm agent on port " + std::to_string(existing), "trace", true);
-        attach_providers(existing);
-        publish_chrome_agent_status("connected");
+    if (existing != 0) {
+        // Only a process that passed authenticated registration survives startup.
         ensure_chat_events_pump();
         return true;
     }
-    for (int i = 0; i < k_port_tries; ++i) {
-        const int port = pm::agent_http_port() + i;
-        if (!probe_ready(port))
-            continue;
-        push_debug("reusing llm agent on port " + std::to_string(port), "trace", true);
-        {
-            std::lock_guard lock(g_agent.mu);
-            if (!g_agent.owned)
-                g_agent.port = port;
+    const auto settings = connection::read(err);
+    if (!err.empty()) return false;
+    int port = settings.port;
+    if (port) {
+        if (!connect_existing(settings, err)) return false;
+    } else {
+        const std::wstring exe = find_tanit_cli();
+        if (exe.empty()) {
+            err = std::string(pm::brand::k_exe_basename_cli_u8) + " is not on PATH";
+            push_debug(err, "error", true);
+            return false;
         }
-        attach_providers(port);
-        publish_chrome_agent_status("connected");
-        ensure_chat_events_pump();
-        return true;
+        for (int i = 0; i < k_port_tries; ++i) {
+            const int candidate = pm::agent_http_port() + i;
+            if (spawn_on_port(exe, candidate)) {
+                port = candidate;
+                break;
+            }
+            std::lock_guard lock(g_agent.mu);
+            disconnect_locked();
+        }
+        if (!port) {
+            err = "llm agent --serve did not become ready";
+            push_debug(err, "error", true);
+            return false;
+        }
+        attach_host_tool_provider(port);
     }
-    const std::wstring exe = find_tanit_cli();
-    if (exe.empty()) {
-        err = std::string(pm::brand::k_exe_basename_cli_u8) + " is not on PATH";
+    if (!attach_providers(port, err)) {
         push_debug(err, "error", true);
+        std::lock_guard lock(g_agent.mu);
+        disconnect_locked();
         return false;
     }
-    for (int i = 0; i < k_port_tries; ++i) {
-        const int port = pm::agent_http_port() + i;
-        if (spawn_on_port(exe, port)) {
-            attach_providers(port);
-            publish_chrome_agent_status("connected");
-            ensure_chat_events_pump();
-            return true;
-        }
-        std::lock_guard lock(g_agent.mu);
-        close_owned_locked();
-    }
-    err = "llm agent --serve did not become ready";
-    push_debug(err, "error", true);
-    return false;
+    publish_chrome_agent_status("connected");
+    ensure_chat_events_pump();
+    return true;
 }
 
 int current_port()
@@ -783,19 +983,20 @@ void idle_loop()
 {
     for (;;) {
         ::Sleep(5000);
+        std::lock_guard lifecycle(g_agent.lifecycle);
         bool stopped = false;
         {
             std::lock_guard lock(g_agent.mu);
-            if (!g_agent.owned || !g_agent.process || g_agent.inflight > 0)
+            if (!g_agent.process || g_agent.inflight > 0)
                 continue;
             if (g_agent.activity != 0 && ::GetTickCount64() - g_agent.activity >= k_idle_ms) {
-                close_owned_locked();
+                disconnect_locked();
                 stopped = true;
             }
         }
         if (stopped) {
             stop_chat_events_pump();
-            push_debug("idle: owned llm agent stopped after 60s quiet", "warn", true);
+            push_debug("idle: disconnected from agent after 60s quiet", "trace", true);
             publish_chrome_agent_status("disconnected");
         }
     }
@@ -815,11 +1016,12 @@ nlohmann::json presets_from_models(const nlohmann::json& models)
         if (!row.is_object()) continue;
         const std::string name = row.value("id", std::string{});
         if (name.empty()) continue;
-        const std::string id = row.value("tanit_preset_id", name);
-        const bool is_default = row.value("tanit_is_default", false);
+        const bool placeholder = name == "default" && !row.contains("tanit_preset_id");
+        const std::string id = row.value("tanit_preset_id", std::string{});
+        const bool is_default = placeholder || row.value("tanit_is_default", false);
         presets.push_back({
-            {"id", id},
-            {"name", name},
+            {"id", id.empty() ? name : id},
+            {"name", placeholder ? "Server default" : name},
             {"is_default", is_default},
             {"isDefault", is_default},
         });
@@ -840,8 +1042,9 @@ nlohmann::json provider_reply(const nlohmann::json& message, bool ok,
 
 void handle_sse_block(const std::string& block, const std::string& run_id,
                       const std::string& chat_session, std::string& full, int& seq, bool& finished,
-                      nlohmann::json& usage)
+                      nlohmann::json& usage, std::string& stream_error)
 {
+    if (!stream_error.empty()) return;
     std::string data;
     std::string event_name;
     size_t i = 0;
@@ -871,9 +1074,8 @@ void handle_sse_block(const std::string& block, const std::string& run_id,
     }
     if (chunk.contains("error")) {
         const auto& err = chunk["error"];
-        const std::string message = err.is_object() ? err.value("message", std::string{"agent failed"})
-                                                     : err.dump();
-        push_event("appendText", nlohmann::json::array({nlohmann::json{{"role", "error"}, {"text", message}}}));
+        stream_error = err.is_object() ? err.value("message", std::string{"agent failed"}) : err.dump();
+        if (stream_error.empty()) stream_error = "agent failed";
         finished = true;
         return;
     }
@@ -1014,20 +1216,32 @@ void run_turn(nlohmann::json message)
         finish_turn(run_id, chat_session, {}, false, err);
         return;
     }
-    if (preset.empty()) {
+    // A cached panel selection can belong to a different server. Never let
+    // the OpenAI-compatible endpoint reinterpret a stale preset as a model.
+    {
         const HttpReply models = http_exchange(current_port(), L"GET", L"/v1/models", {}, false, {});
+        if (models.status != 200 || !models.error.empty()) {
+            finish_turn(run_id, chat_session, {}, false, "Could not read the server's chat presets.");
+            return;
+        }
         try {
             const auto parsed = nlohmann::json::parse(models.body);
             const auto rows = presets_from_models(parsed);
+            std::string preferred;
+            bool found = false;
             for (const auto& row : rows) {
-                if (row.value("is_default", false)) {
-                    preset = row.value("id", std::string{});
-                    break;
-                }
+                const auto id = row.value("id", std::string{});
+                if (id == preset) found = true;
+                if (preferred.empty() || row.value("is_default", false)) preferred = id;
             }
-            if (preset.empty() && !rows.empty())
-                preset = rows.front().value("id", std::string{});
+            if (preset.empty()) preset = preferred;
+            else if (!found) {
+                finish_turn(run_id, chat_session, {}, false, "Chat preset unavailable. Reopen the panel and select a server preset.");
+                return;
+            }
         } catch (...) {
+            finish_turn(run_id, chat_session, {}, false, "Invalid chat preset list.");
+            return;
         }
     }
     if (preset.empty()) {
@@ -1057,6 +1271,7 @@ void run_turn(nlohmann::json message)
     std::string full;
     int seq = 0;
     bool finished = false;
+    std::string stream_error;
     nlohmann::json usage;
     const int port = current_port();
     const HttpReply reply = http_exchange(port, L"POST", L"/v1/chat/completions", body.dump(), true,
@@ -1065,22 +1280,24 @@ void run_turn(nlohmann::json message)
             for (;;) {
                 const auto cut = pending.find("\n\n");
                 if (cut == std::string::npos) break;
-                handle_sse_block(pending.substr(0, cut), run_id, chat_session, full, seq, finished, usage);
+                handle_sse_block(pending.substr(0, cut), run_id, chat_session, full, seq, finished, usage, stream_error);
                 pending.erase(0, cut + 2);
             }
         });
     if (!finished && !pending.empty())
-        handle_sse_block(pending, run_id, chat_session, full, seq, finished, usage);
+        handle_sse_block(pending, run_id, chat_session, full, seq, finished, usage, stream_error);
     if (g_agent.cancel.load()) {
         finish_turn(run_id, chat_session, full, false, "cancelled");
         return;
     }
-    if ((reply.status == 0 || reply.status >= 400) && full.empty()) {
-        finish_turn(run_id, chat_session, {}, false,
+    if (reply.status != 200 || !reply.error.empty()) {
+        finish_turn(run_id, chat_session, full, false,
                     reply.error.empty() ? "agent request failed" : reply.error);
         return;
     }
-    finish_turn(run_id, chat_session, full, true, {}, usage);
+    if (!stream_error.empty())
+        push_event("appendText", nlohmann::json::array({nlohmann::json{{"role", "error"}, {"text", stream_error}}}));
+    finish_turn(run_id, chat_session, full, stream_error.empty(), stream_error, usage);
 }
 
 nlohmann::json forward_agent_json(const nlohmann::json& message, const wchar_t* method,
@@ -1089,8 +1306,10 @@ nlohmann::json forward_agent_json(const nlohmann::json& message, const wchar_t* 
     std::string err;
     if (!ensure_agent(err))
         return provider_reply(message, false, {}, err);
-    const HttpReply reply = http_exchange(current_port(), method, path, payload, false, {});
-    if (reply.status != 200)
+    auto reply = http_exchange(current_port(), method, path, payload, false, {});
+    if (reply.status == 404 && std::wstring_view(path) == L"/v1/chat/credit")
+        reply = http_exchange(current_port(), method, L"/v1/credit", payload, false, {});
+    if (reply.status != 200 || !reply.error.empty())
         return provider_reply(message, false, {},
                               reply.error.empty() ? "agent request failed" : reply.error);
     try {
@@ -1557,6 +1776,7 @@ void start_speak(std::string text)
 
 void release_owned_agent()
 {
+    std::lock_guard lifecycle(g_agent.lifecycle);
     ++g_rt_gen;
     close_realtime_request();
     stop_chat_events_pump();
@@ -1567,7 +1787,7 @@ void release_owned_agent()
         stream = g_agent.stream_request;
         g_agent.stream_request = nullptr;
         g_agent.inflight = 0;
-        close_owned_locked();
+        disconnect_locked();
     }
     if (stream)
         ::WinHttpCloseHandle(stream);
@@ -1627,6 +1847,9 @@ nlohmann::json handle_chrome_chat(const nlohmann::json& message)
     if (kind != "poll" && kind != "ready" && kind != "chatWebState"
         && kind != "requestContext" && kind != "hostLog" && kind != "getStatus")
         touch_activity();
+
+    if (kind == "serverOptionsGet" || kind == "serverOptionsSet")
+        return server_options(message, kind == "serverOptionsSet");
 
     if (kind == "cliDirGet") {
         const std::wstring dir = options_cli_dir();
@@ -1717,8 +1940,10 @@ nlohmann::json handle_chrome_chat(const nlohmann::json& message)
                 return provider_reply(message, false, {}, "preset list was not JSON");
             }
         }
+        if (method == "getAccountStatus")
+            return forward_agent_json(message, L"GET", L"/v1/chat/account", {});
         if (method == "getCreditInfo")
-            return forward_agent_json(message, L"GET", L"/v1/credit", {});
+            return forward_agent_json(message, L"GET", L"/v1/chat/credit", {});
         if (method == "listChatSessions")
             return forward_agent_json(message, L"GET", L"/v1/chat/sessions", {});
         if (method == "loadChatSession") {
@@ -1753,6 +1978,8 @@ nlohmann::json handle_chrome_chat(const nlohmann::json& message)
             HttpReply http;
             if (agent_up)
                 http = http_exchange(current_port(), L"POST", L"/v1/chat/commands/run", body.dump(), false, {});
+            if (!agent_up || http.status == 401 || http.status == 403)
+                return provider_reply(message, false, {}, agent_up ? http.error : agent_err);
             nlohmann::json parsed = nlohmann::json::object();
             bool parsed_ok = false;
             if (agent_up && http.status == 200) {
@@ -1762,7 +1989,7 @@ nlohmann::json handle_chrome_chat(const nlohmann::json& message)
                 } catch (...) {
                 }
             }
-            const bool missing_route = !agent_up || http.status == 404 || !parsed_ok;
+            const bool missing_route = http.status == 404 || !parsed_ok;
             if (parsed_ok && parsed.value("ok", false))
                 return provider_reply(message, true,
                                       parsed.contains("data") ? parsed["data"] : nlohmann::json::object(), {});
@@ -2053,14 +2280,13 @@ nlohmann::json handle_chrome_chat(const nlohmann::json& message)
     }
 
     if (kind == "agentReload") {
-        const int port = current_port();
+        const int port = [] {
+            std::lock_guard lock(g_agent.mu);
+            return g_agent.external ? 0 : g_agent.port;
+        }();
         if (port > 0)
             http_exchange(port, L"POST", L"/v1/speak/stop", "{}", false, {});
         release_owned_agent();
-        {
-            std::lock_guard lock(g_agent.mu);
-            g_agent.port = 0;
-        }
         std::string err;
         const bool ok = ensure_agent(err);
         nlohmann::json ack = {{"kind", "ack"}, {"ok", ok}};

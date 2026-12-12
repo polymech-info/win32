@@ -37,7 +37,7 @@ std::string g_token;
 std::mutex g_snap_mu;
 nlohmann::json g_snapshot = nlohmann::json::object();
 
-constexpr const char* k_extension_origin = "chrome-extension://bhpeejlpjkdlbibojmbdhdcondflmban";
+constexpr const char* k_extension_origin = "chrome-extension://hophhmifpnfjlknfgofjpbpgmahkhmhh";
 
 std::string cors_headers(const std::string& origin)
 {
