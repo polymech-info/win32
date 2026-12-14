@@ -1738,7 +1738,7 @@ void start_speak(std::string text)
 {
     if (text.empty())
         return;
-    push_event("ttsStarted", nlohmann::json::array());
+    push_event("ttsStarted", nlohmann::json::array({ text }));
     std::thread([text = std::move(text)] {
         std::string err;
         if (!ensure_agent(err)) {
