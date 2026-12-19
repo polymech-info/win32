@@ -25,6 +25,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cwchar>
 #include <filesystem>
@@ -55,8 +56,13 @@ struct AgentProcess {
     ULONGLONG activity = 0;
     int inflight = 0;
     std::atomic<bool> cancel{false};
+    std::atomic<bool> stream_cancel{false};
+    std::atomic<bool> realtime_cancel{false};
+    std::atomic<bool> live_cancel{false};
+    std::atomic<bool> chat_ev_cancel{false};
     HINTERNET stream_request = nullptr;
     HINTERNET realtime_request = nullptr;
+    HINTERNET live_request = nullptr;
     HINTERNET chat_events_request = nullptr;
     std::vector<nlohmann::json> events;
     struct DebugLine {
@@ -69,7 +75,17 @@ struct AgentProcess {
 AgentProcess g_agent;
 std::once_flag g_idle_once;
 std::atomic<int> g_rt_gen{0};
+std::atomic<int> g_live_gen{0};
 std::atomic<int> g_chat_ev_gen{0};
+std::atomic<bool> g_live_owned{false};
+std::atomic<bool> g_turn_busy{false};
+std::mutex g_live_meta_mu;
+std::string g_live_call_id;
+std::uint64_t g_live_tab_gen = 0;
+std::mutex g_frame_mu;
+std::string g_frame_pending;
+std::uint64_t g_frame_seq = 0;
+bool g_frame_busy = false;
 std::mutex g_chat_sub_mu;
 std::string g_chat_sender;
 std::uint64_t g_chat_after = 0;
@@ -126,10 +142,41 @@ void push_event_row(nlohmann::json row)
     publish_chrome_chat_events(events);
 }
 
+void clip_utf8(std::string& text, std::size_t max)
+{
+    if (text.size() <= max)
+        return;
+    std::size_t end = max;
+    while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xc0) == 0x80)
+        --end;
+    text.resize(end);
+}
+
+bool take_sse_event(std::string& pending, std::string& block)
+{
+    std::size_t best = std::string::npos;
+    std::size_t sep = 0;
+    const auto consider = [&](const char* token, std::size_t n) {
+        const auto pos = pending.find(token);
+        if (pos != std::string::npos && (best == std::string::npos || pos < best)) {
+            best = pos;
+            sep = n;
+        }
+    };
+    consider("\r\n\r\n", 4);
+    consider("\n\n", 2);
+    consider("\r\r", 2);
+    if (best == std::string::npos)
+        return false;
+    block = pending.substr(0, best);
+    pending.erase(0, best + sep);
+    return true;
+}
+
 void push_debug(std::string line, const char* level = "trace", bool flush = false)
 {
     if (line.empty()) return;
-    if (line.size() > 1024) line.resize(1024);
+    clip_utf8(line, 1024);
     nlohmann::json events;
     {
         std::lock_guard lock(g_agent.mu);
@@ -162,6 +209,11 @@ void start_log_reader(HANDLE read_pipe)
             if (!::ReadFile(read_pipe, buf, sizeof(buf), &n, nullptr) || n == 0)
                 break;
             pending.append(buf, buf + n);
+            if (pending.size() > 64 * 1024 && pending.find('\n') == std::string::npos) {
+                clip_utf8(pending, 1024);
+                push_debug(pending);
+                pending.clear();
+            }
             for (;;) {
                 const auto cut = pending.find('\n');
                 if (cut == std::string::npos) break;
@@ -190,16 +242,28 @@ struct HttpReply {
     std::string error;
 };
 
+bool stream_cancelled(bool honor_cancel, const std::atomic<bool>* extra)
+{
+    if (honor_cancel && (g_agent.cancel.load() || g_agent.stream_cancel.load()))
+        return true;
+    return extra && extra->load();
+}
+
 bool read_http(HINTERNET request, std::string& body, const std::function<void(std::string_view)>& on_chunk,
-               bool honor_cancel)
+               bool honor_cancel, const std::atomic<bool>* extra = nullptr)
 {
     for (;;) {
-        if (honor_cancel && g_agent.cancel.load()) {
+        if (stream_cancelled(honor_cancel, extra))
+            return false;
+        DWORD avail = 0;
+        if (!::WinHttpQueryDataAvailable(request, &avail)) {
+            if (::GetLastError() == ERROR_WINHTTP_TIMEOUT) {
+                if (stream_cancelled(honor_cancel, extra))
+                    return false;
+                continue;
+            }
             return false;
         }
-        DWORD avail = 0;
-        if (!::WinHttpQueryDataAvailable(request, &avail))
-            return false;
         if (avail == 0)
             return true;
         std::string chunk(avail, '\0');
@@ -237,7 +301,8 @@ DWORD listener_pid(int port)
 HttpReply http_exchange(int port, const wchar_t* method, const wchar_t* path,
                         const std::string& payload, bool stream,
                         const std::function<void(std::string_view)>& on_chunk,
-                        HINTERNET* hold = nullptr)
+                        HINTERNET* hold = nullptr,
+                        std::atomic<bool>* stream_cancel = nullptr)
 {
     HttpReply reply;
     std::wstring headers;
@@ -263,7 +328,7 @@ HttpReply http_exchange(int port, const wchar_t* method, const wchar_t* path,
         return reply;
     }
     const bool long_read = stream || hold != nullptr;
-    ::WinHttpSetTimeouts(session, 4000, 4000, 15000, long_read ? 0 : 15000);
+    ::WinHttpSetTimeouts(session, 4000, 4000, 15000, long_read ? 5000 : 15000);
     HINTERNET connect = ::WinHttpConnect(session, L"127.0.0.1", static_cast<INTERNET_PORT>(port), 0);
     if (!connect) {
         ::WinHttpCloseHandle(session);
@@ -287,6 +352,10 @@ HttpReply http_exchange(int port, const wchar_t* method, const wchar_t* path,
         return reply;
     }
     if (hold || stream) {
+        if (stream_cancel)
+            stream_cancel->store(false);
+        else if (stream)
+            g_agent.stream_cancel.store(false);
         std::lock_guard lock(g_agent.mu);
         if (hold)
             *hold = request;
@@ -300,7 +369,8 @@ HttpReply http_exchange(int port, const wchar_t* method, const wchar_t* path,
         && ::WinHttpReceiveResponse(request, nullptr);
     if (!sent) {
         const auto code = ::GetLastError();
-        reply.error = stream && g_agent.cancel.load() ? "cancelled" : "agent WinHTTP error " + std::to_string(code);
+        reply.error = stream_cancelled(stream && hold == nullptr, stream_cancel)
+            ? "cancelled" : "agent WinHTTP error " + std::to_string(code);
     } else {
         DWORD status = 0;
         DWORD status_len = sizeof(status);
@@ -315,20 +385,23 @@ HttpReply http_exchange(int port, const wchar_t* method, const wchar_t* path,
                 + utf8_from_wide(std::wstring(route.substr(0, route.find(L'?'))));
             if (status == 401) reply.error += ": authentication required";
             if (status == 403) reply.error += ": access denied";
-        } else if (!read_http(request, reply.body, on_chunk, stream && hold == nullptr) && reply.error.empty())
-            reply.error = (stream && g_agent.cancel.load()) ? "cancelled" : "agent response truncated";
+            std::string err_body;
+            if (read_http(request, err_body, {}, false) && !err_body.empty()) {
+                clip_utf8(err_body, 512);
+                reply.body = err_body;
+            }
+        } else if (!read_http(request, reply.body, on_chunk, stream || hold != nullptr, stream_cancel)
+                   && reply.error.empty())
+            reply.error = stream_cancelled(stream || hold != nullptr, stream_cancel)
+                ? "cancelled" : "agent response truncated";
     }
-    bool close_request = true;
     if (hold || stream) {
         std::lock_guard lock(g_agent.mu);
         HINTERNET& slot = hold ? *hold : g_agent.stream_request;
         if (slot == request)
             slot = nullptr;
-        else
-            close_request = false;
     }
-    if (close_request)
-        ::WinHttpCloseHandle(request);
+    ::WinHttpCloseHandle(request);
     ::WinHttpCloseHandle(connect);
     ::WinHttpCloseHandle(session);
     return reply;
@@ -1049,9 +1122,14 @@ void handle_sse_block(const std::string& block, const std::string& run_id,
     std::string event_name;
     size_t i = 0;
     while (i < block.size()) {
-        const size_t end = block.find('\n', i);
-        const std::string line = block.substr(i, end == std::string::npos ? std::string::npos : end - i);
-        i = end == std::string::npos ? block.size() : end + 1;
+        size_t end = i;
+        while (end < block.size() && block[end] != '\n' && block[end] != '\r')
+            ++end;
+        std::string line = block.substr(i, end - i);
+        if (end < block.size() && block[end] == '\r' && end + 1 < block.size() && block[end + 1] == '\n')
+            i = end + 2;
+        else
+            i = end < block.size() ? end + 1 : block.size();
         if (line.rfind("data:", 0) == 0) {
             std::string piece = line.substr(5);
             if (!piece.empty() && piece[0] == ' ') piece.erase(piece.begin());
@@ -1147,11 +1225,16 @@ void handle_sse_block(const std::string& block, const std::string& run_id,
         }
         return;
     }
+    if (chunk.contains("usage") && chunk["usage"].is_object()
+        && (chunk["usage"].contains("prompt_tokens") || chunk["usage"].contains("completion_tokens")
+            || chunk["usage"].contains("total_tokens")))
+        usage = chunk["usage"];
     if (!chunk.contains("choices") || !chunk["choices"].is_array() || chunk["choices"].empty())
         return;
     const auto& choice = chunk["choices"][0];
-    if (choice.contains("delta") && choice["delta"].is_object()) {
-        const std::string piece = choice["delta"].value("content", std::string{});
+    if (choice.contains("delta") && choice["delta"].is_object()
+        && choice["delta"].contains("content") && choice["delta"]["content"].is_string()) {
+        const std::string piece = choice["delta"]["content"].get<std::string>();
         if (!piece.empty()) {
             full += piece;
             push_event("appendAssistantDelta", nlohmann::json::array({nlohmann::json{
@@ -1162,10 +1245,6 @@ void handle_sse_block(const std::string& block, const std::string& run_id,
             }}));
         }
     }
-    if (chunk.contains("usage") && chunk["usage"].is_object()
-        && (chunk["usage"].contains("prompt_tokens") || chunk["usage"].contains("completion_tokens")
-            || chunk["usage"].contains("total_tokens")))
-        usage = chunk["usage"];
     if (choice.contains("finish_reason") && !choice["finish_reason"].is_null())
         finished = true;
 }
@@ -1191,6 +1270,10 @@ void finish_turn(const std::string& run_id, const std::string& chat_session,
 
 void run_turn(nlohmann::json message)
 {
+    struct TurnDone {
+        ~TurnDone() { g_turn_busy.store(false); }
+    } turn_done;
+    try {
     std::string prompt = message.value("prompt", std::string{});
     if (message.contains("browser") && message["browser"].is_object()) {
         note_browser_snapshot(message["browser"]);
@@ -1266,7 +1349,10 @@ void run_turn(nlohmann::json message)
         if (!tanit.empty())
             body["tanit"] = std::move(tanit);
     }
-    g_agent.cancel.store(false);
+    if (g_agent.cancel.load() || g_agent.stream_cancel.load()) {
+        finish_turn(run_id, chat_session, {}, false, "cancelled");
+        return;
+    }
     std::string pending;
     std::string full;
     int seq = 0;
@@ -1277,16 +1363,14 @@ void run_turn(nlohmann::json message)
     const HttpReply reply = http_exchange(port, L"POST", L"/v1/chat/completions", body.dump(), true,
         [&](std::string_view chunk) {
             pending.append(chunk.data(), chunk.size());
-            for (;;) {
-                const auto cut = pending.find("\n\n");
-                if (cut == std::string::npos) break;
-                handle_sse_block(pending.substr(0, cut), run_id, chat_session, full, seq, finished, usage, stream_error);
-                pending.erase(0, cut + 2);
-            }
-        });
-    if (!finished && !pending.empty())
+            std::string block;
+            while (take_sse_event(pending, block))
+                handle_sse_block(block, run_id, chat_session, full, seq, finished, usage, stream_error);
+        },
+        nullptr, &g_agent.stream_cancel);
+    if (!pending.empty())
         handle_sse_block(pending, run_id, chat_session, full, seq, finished, usage, stream_error);
-    if (g_agent.cancel.load()) {
+    if (g_agent.cancel.load() || g_agent.stream_cancel.load()) {
         finish_turn(run_id, chat_session, full, false, "cancelled");
         return;
     }
@@ -1295,9 +1379,18 @@ void run_turn(nlohmann::json message)
                     reply.error.empty() ? "agent request failed" : reply.error);
         return;
     }
+    if (!finished) {
+        finish_turn(run_id, chat_session, full, false, "stream ended before completion");
+        return;
+    }
     if (!stream_error.empty())
         push_event("appendText", nlohmann::json::array({nlohmann::json{{"role", "error"}, {"text", stream_error}}}));
     finish_turn(run_id, chat_session, full, stream_error.empty(), stream_error, usage);
+    } catch (const std::exception& ex) {
+        finish_turn("chrome", message.value("chat_session_id", std::string{"chrome"}), {}, false, ex.what());
+    } catch (...) {
+        finish_turn("chrome", "chrome", {}, false, "chat turn failed");
+    }
 }
 
 nlohmann::json forward_agent_json(const nlohmann::json& message, const wchar_t* method,
@@ -1344,8 +1437,10 @@ bool is_web_url(const std::string& path)
 
 std::wstring chrome_work_dir()
 {
+    static std::mutex work_mu;
     static std::wstring cached;
     static bool ready = false;
+    std::lock_guard lock(work_mu);
     if (ready)
         return cached;
     ready = true;
@@ -1366,8 +1461,10 @@ std::wstring chrome_work_dir()
         return {};
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
-    if (ec)
+    if (ec) {
+        ready = false;
         return {};
+    }
     cached = dir.wstring();
     return cached;
 }
@@ -1385,37 +1482,6 @@ std::string utf8_from_wide(const std::wstring& text)
     return out;
 }
 
-std::wstring find_file_named(const std::filesystem::path& root, const std::wstring& name)
-{
-    if (name.empty())
-        return {};
-    std::error_code ec;
-    if (!std::filesystem::exists(root, ec))
-        return {};
-    std::filesystem::recursive_directory_iterator it(
-        root, std::filesystem::directory_options::skip_permission_denied, ec);
-    if (ec)
-        return {};
-    int seen = 0;
-    for (; it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
-        if (ec) {
-            ec.clear();
-            continue;
-        }
-        if (++seen > 4000)
-            break;
-        if (it.depth() > 3) {
-            it.disable_recursion_pending();
-            continue;
-        }
-        if (!it->is_regular_file(ec))
-            continue;
-        if (it->path().filename().wstring() == name)
-            return it->path().wstring();
-    }
-    return {};
-}
-
 std::wstring resolve_open_path(const std::string& raw)
 {
     if (raw.empty() || is_web_url(raw))
@@ -1430,8 +1496,7 @@ std::wstring resolve_open_path(const std::string& raw)
     std::error_code ec;
     if (std::filesystem::exists(path, ec))
         return path.wstring();
-    const std::wstring name = media::path::path_from_utf8(raw).filename().wstring();
-    return find_file_named(root, name);
+    return {};
 }
 
 void shell_open_target(const std::wstring& target, const wchar_t* verb)
@@ -1457,14 +1522,7 @@ namespace {
 
 void close_chat_events_request()
 {
-    HINTERNET request = nullptr;
-    {
-        std::lock_guard lock(g_agent.mu);
-        request = g_agent.chat_events_request;
-        g_agent.chat_events_request = nullptr;
-    }
-    if (request)
-        ::WinHttpCloseHandle(request);
+    g_agent.chat_ev_cancel.store(true);
 }
 
 void stop_chat_events_pump()
@@ -1521,15 +1579,11 @@ void pump_chat_events(int gen, int port, std::string sender, std::uint64_t after
             if (g_chat_ev_gen.load() != gen)
                 return;
             pending.append(chunk.data(), chunk.size());
-            for (;;) {
-                const auto cut = pending.find("\n\n");
-                if (cut == std::string::npos)
-                    break;
-                apply_chat_events_block(pending.substr(0, cut));
-                pending.erase(0, cut + 2);
-            }
+            std::string block;
+            while (take_sse_event(pending, block))
+                apply_chat_events_block(block);
         },
-        &g_agent.chat_events_request);
+        &g_agent.chat_events_request, &g_agent.chat_ev_cancel);
     if (!pending.empty() && g_chat_ev_gen.load() == gen)
         apply_chat_events_block(pending);
     if (g_chat_ev_gen.load() == gen && g_chat_ev_port.load() == port)
@@ -1587,14 +1641,7 @@ void note_chat_sender(const std::string& raw, std::uint64_t after)
 
 void close_realtime_request()
 {
-    HINTERNET request = nullptr;
-    {
-        std::lock_guard lock(g_agent.mu);
-        request = g_agent.realtime_request;
-        g_agent.realtime_request = nullptr;
-    }
-    if (request)
-        ::WinHttpCloseHandle(request);
+    g_agent.realtime_cancel.store(true);
 }
 
 void apply_realtime_block(const std::string& block, bool& saw_done)
@@ -1642,30 +1689,106 @@ void pump_realtime(int gen)
                 return;
             touch_activity();
             pending.append(chunk.data(), chunk.size());
-            for (;;) {
-                const auto cut = pending.find("\n\n");
-                if (cut == std::string::npos)
-                    break;
-                apply_realtime_block(pending.substr(0, cut), saw_done);
-                pending.erase(0, cut + 2);
-            }
+            std::string block;
+            while (take_sse_event(pending, block))
+                apply_realtime_block(block, saw_done);
         },
-        &g_agent.realtime_request);
+        &g_agent.realtime_request, &g_agent.realtime_cancel);
     if (!pending.empty() && g_rt_gen.load() == gen)
         apply_realtime_block(pending, saw_done);
     if (g_rt_gen.load() != gen || saw_done)
         return;
-    if (reply.status != 200) {
-        const std::string err = reply.error.empty() ? "realtime session failed" : reply.error;
-        push_event("realtimeError", nlohmann::json::array({err}));
-    }
-    push_event("realtimeDone", nlohmann::json::array());
+    const std::string err = reply.error.empty()
+        ? "realtime contact lost; shutdown unconfirmed"
+        : reply.error;
+    push_event("realtimeError", nlohmann::json::array({err}));
 }
 
 void push_realtime_failure(const std::string& err)
 {
     push_event("realtimeError", nlohmann::json::array({err.empty() ? "realtime session failed" : err}));
     push_event("realtimeDone", nlohmann::json::array());
+}
+
+void close_live_request()
+{
+    g_agent.live_cancel.store(true);
+}
+
+void apply_live_block(const std::string& block, bool& saw_done)
+{
+    std::string data;
+    size_t i = 0;
+    while (i < block.size()) {
+        size_t end = i;
+        while (end < block.size() && block[end] != '\n' && block[end] != '\r')
+            ++end;
+        std::string line = block.substr(i, end - i);
+        if (end < block.size() && block[end] == '\r' && end + 1 < block.size() && block[end + 1] == '\n')
+            i = end + 2;
+        else
+            i = end < block.size() ? end + 1 : block.size();
+        if (line.rfind("data:", 0) != 0)
+            continue;
+        std::string rest = line.substr(5);
+        if (!rest.empty() && rest.front() == ' ')
+            rest.erase(rest.begin());
+        data += rest;
+    }
+    if (data.empty())
+        return;
+    const auto ev = media::json::try_parse(data);
+    if (!ev.is_object())
+        return;
+    const std::string method = ev.value("method", std::string{});
+    if (method.empty() || !ev.contains("args") || !ev["args"].is_array())
+        return;
+    if ((method == "liveReady" || method == "liveState") && !ev["args"].empty() && ev["args"][0].is_object()) {
+        std::lock_guard lock(g_live_meta_mu);
+        if (ev["args"][0].contains("call_id") && ev["args"][0]["call_id"].is_string())
+            g_live_call_id = ev["args"][0]["call_id"].get<std::string>();
+        if (ev["args"][0].contains("tab_generation") && ev["args"][0]["tab_generation"].is_number_unsigned())
+            g_live_tab_gen = ev["args"][0]["tab_generation"].get<std::uint64_t>();
+    }
+    push_event(method.c_str(), ev["args"]);
+    if (method == "liveDone") {
+        saw_done = true;
+        g_live_owned.store(false);
+    }
+}
+
+void pump_live(int gen)
+{
+    if (g_live_gen.load() != gen)
+        return;
+    std::string pending;
+    bool saw_done = false;
+    const HttpReply reply = http_exchange(
+        current_port(), L"GET", L"/v1/live/events", {}, false,
+        [&](std::string_view chunk) {
+            if (g_live_gen.load() != gen)
+                return;
+            touch_activity();
+            pending.append(chunk.data(), chunk.size());
+            std::string block;
+            while (take_sse_event(pending, block))
+                apply_live_block(block, saw_done);
+        },
+        &g_agent.live_request, &g_agent.live_cancel);
+    if (!pending.empty() && g_live_gen.load() == gen)
+        apply_live_block(pending, saw_done);
+    if (g_live_gen.load() != gen || saw_done)
+        return;
+    const std::string err = reply.error.empty()
+        ? "GPT-Live contact lost; shutdown unconfirmed"
+        : reply.error;
+    push_event("liveError", nlohmann::json::array({err}));
+}
+
+void push_live_failure(const std::string& err)
+{
+    push_event("liveError", nlohmann::json::array({err.empty() ? "GPT-Live session failed" : err}));
+    push_event("liveDone", nlohmann::json::array());
 }
 
 std::atomic<bool> g_picker_open{false};
@@ -1702,7 +1825,7 @@ void start_context_picker(bool folder)
         dlg->SetTitle(folder ? L"Select a folder to add to chat" : L"Add files to chat");
         HWND owner = ::GetForegroundWindow();
         HRESULT shown = dlg->Show(owner);
-        if (FAILED(shown) && owner)
+        if (FAILED(shown) && shown != HRESULT_FROM_WIN32(ERROR_CANCELLED) && owner)
             shown = dlg->Show(nullptr);
         nlohmann::json paths = nlohmann::json::array();
         if (SUCCEEDED(shown)) {
@@ -1779,18 +1902,15 @@ void release_owned_agent()
     std::lock_guard lifecycle(g_agent.lifecycle);
     ++g_rt_gen;
     close_realtime_request();
+    close_live_request();
     stop_chat_events_pump();
     g_agent.cancel.store(true);
-    HINTERNET stream = nullptr;
+    g_agent.stream_cancel.store(true);
     {
         std::lock_guard lock(g_agent.mu);
-        stream = g_agent.stream_request;
-        g_agent.stream_request = nullptr;
         g_agent.inflight = 0;
         disconnect_locked();
     }
-    if (stream)
-        ::WinHttpCloseHandle(stream);
 }
 
 void stop_speak()
@@ -1840,6 +1960,11 @@ nlohmann::json handle_chrome_chat(const nlohmann::json& message)
         return with_request({{"kind", "ack"}, {"ok", true}}, message);
     }
     if (kind == "panelClosed") {
+        if (g_live_owned.load() && current_port() > 0)
+            http_exchange(current_port(), L"POST", L"/v1/live/stop", "{}", false, {});
+        g_live_owned.store(false);
+        ++g_live_gen;
+        close_live_request();
         release_owned_agent();
         return with_request({{"kind", "ack"}, {"ok", true}}, message);
     }
@@ -1989,13 +2114,14 @@ nlohmann::json handle_chrome_chat(const nlohmann::json& message)
                 } catch (...) {
                 }
             }
-            const bool missing_route = http.status == 404 || !parsed_ok;
             if (parsed_ok && parsed.value("ok", false))
                 return provider_reply(message, true,
                                       parsed.contains("data") ? parsed["data"] : nlohmann::json::object(), {});
-            if (parsed_ok && !parsed.value("needsUi", false) && !missing_route)
+            if (!(parsed_ok && parsed.value("needsUi", false)))
                 return provider_reply(message, false, {},
-                                      parsed.value("error", std::string{"commandRun failed"}));
+                                      parsed_ok
+                                          ? parsed.value("error", std::string{"commandRun failed"})
+                                          : (http.error.empty() ? "commandRun failed" : http.error));
             nlohmann::json reply;
             std::string err;
             if (!command_run_via_cmd_ipc(message, reply, err))
@@ -2030,7 +2156,7 @@ nlohmann::json handle_chrome_chat(const nlohmann::json& message)
         if (method == "typeaheadPresetsGet")
             return forward_agent_json(message, L"GET", L"/v1/chat/typeahead-presets", {});
         if (method == "searchCancel" || method == "searchCancelAll")
-            return provider_reply(message, true, nlohmann::json::object(), {});
+            return provider_reply(message, false, {}, "search cancel is not supported");
         if (method == "searchStart") {
             nlohmann::json body = {
                 {"query", message.value("query", std::string{})},
@@ -2168,6 +2294,207 @@ nlohmann::json handle_chrome_chat(const nlohmann::json& message)
         return with_request({{"kind", "ack"}, {"ok", true}}, message);
     }
 
+    if (kind == "liveSources") {
+        std::string err;
+        if (!ensure_agent(err)) {
+            push_event("liveSources", nlohmann::json::array({
+                {{"cameras", nlohmann::json::array()},
+                 {"screens", nlohmann::json::array()},
+                 {"windows", nlohmann::json::array()}},
+            }));
+            return with_request({{"kind", "ack"}, {"ok", false}, {"error", err}}, message);
+        }
+        const HttpReply reply = http_exchange(current_port(), L"GET", L"/v1/live/sources", {}, false, {});
+        nlohmann::json catalog{
+            {"cameras", nlohmann::json::array()},
+            {"screens", nlohmann::json::array()},
+            {"windows", nlohmann::json::array()},
+        };
+        if (reply.status == 200) {
+            const auto parsed = media::json::try_parse(reply.body.empty() ? "{}" : reply.body);
+            if (parsed.is_object()) {
+                if (parsed.contains("cameras")) catalog["cameras"] = parsed["cameras"];
+                if (parsed.contains("screens")) catalog["screens"] = parsed["screens"];
+                if (parsed.contains("windows")) catalog["windows"] = parsed["windows"];
+            }
+        }
+        push_event("liveSources", nlohmann::json::array({std::move(catalog)}));
+        return with_request({{"kind", "ack"}, {"ok", reply.status == 200}}, message);
+    }
+
+    if (kind == "livePreview") {
+        std::string err;
+        if (!ensure_agent(err))
+            return with_request({{"kind", "ack"}, {"ok", false}, {"error", err}}, message);
+        nlohmann::json body{{"id", message.value("id", std::string{})}};
+        const HttpReply reply = http_exchange(current_port(), L"POST", L"/v1/live/preview",
+                                               body.dump(), false, {});
+        if (reply.status == 200) {
+            const auto parsed = media::json::try_parse(reply.body.empty() ? "{}" : reply.body);
+            if (parsed.is_object())
+                push_event("livePreview", nlohmann::json::array({parsed}));
+        }
+        return with_request({{"kind", "ack"}, {"ok", reply.status == 200}}, message);
+    }
+
+    if (kind == "liveStart") {
+        std::string err;
+        if (!ensure_agent(err)) {
+            push_live_failure(err);
+            return with_request({{"kind", "ack"}, {"ok", false}, {"error", err}}, message);
+        }
+        nlohmann::json body{
+            {"preset", message.value("preset", std::string{})},
+            {"chat_session_id", message.value("chat_session_id", std::string{})},
+            {"video_input", message.value("video_input", std::string{})},
+            {"video_on", message.value("video_on", false)},
+            {"standby", message.value("standby", false)},
+        };
+        const HttpReply reply = http_exchange(current_port(), L"POST", L"/v1/live/start",
+                                               body.dump(), false, {});
+        const auto parsed = media::json::try_parse(reply.body.empty() ? "{}" : reply.body);
+        if (reply.status == 409) {
+            const std::string start_err = parsed.is_object()
+                ? parsed.value("error", std::string{"GPT-Live is already running"})
+                : "GPT-Live is already running";
+            push_event("liveError", nlohmann::json::array({start_err}));
+            return with_request({{"kind", "ack"}, {"ok", false}, {"error", start_err}}, message);
+        }
+        if (reply.status != 200 || !parsed.is_object() || !parsed.value("ok", false)) {
+            const std::string start_err = parsed.is_object()
+                ? parsed.value("error", reply.error.empty() ? "GPT-Live start failed" : reply.error)
+                : (reply.error.empty() ? "GPT-Live start failed" : reply.error);
+            push_live_failure(start_err);
+            return with_request({{"kind", "ack"}, {"ok", false}, {"error", start_err}}, message);
+        }
+        {
+            std::lock_guard lock(g_live_meta_mu);
+            g_live_call_id = parsed.value("call_id", std::string{});
+            g_live_tab_gen = 0;
+        }
+        g_live_owned.store(true);
+        const int gen = ++g_live_gen;
+        close_live_request();
+        std::thread(pump_live, gen).detach();
+        return with_request({{"kind", "ack"}, {"ok", true}, {"call_id", parsed.value("call_id", std::string{})}}, message);
+    }
+
+    if (kind == "liveStop") {
+        if (current_port() <= 0) {
+            push_event("liveError", nlohmann::json::array({"GPT-Live stop unconfirmed"}));
+            return with_request({{"kind", "ack"}, {"ok", false}, {"error", "GPT-Live stop unconfirmed"}}, message);
+        }
+        nlohmann::json stop_body{{"call_id", g_live_call_id}};
+        const HttpReply reply = http_exchange(current_port(), L"POST", L"/v1/live/stop", stop_body.dump(), false, {});
+        const auto parsed = media::json::try_parse(reply.body.empty() ? "{}" : reply.body);
+        const bool ok = reply.status == 200 && parsed.is_object() && parsed.value("ok", false);
+        if (!ok) {
+            const std::string stop_err = parsed.is_object()
+                ? parsed.value("error", reply.error.empty() ? "GPT-Live stop failed" : reply.error)
+                : (reply.error.empty() ? "GPT-Live stop failed" : reply.error);
+            push_event("liveError", nlohmann::json::array({stop_err}));
+            return with_request({{"kind", "ack"}, {"ok", false}, {"error", stop_err}}, message);
+        }
+        return with_request({{"kind", "ack"}, {"ok", true}, {"stopping", true}}, message);
+    }
+
+    if (kind == "liveMute") {
+        if (current_port() <= 0)
+            return with_request({{"kind", "ack"}, {"ok", false}, {"error", "agent is not connected"}}, message);
+        nlohmann::json body{{"muted", message.value("muted", false)}, {"call_id", g_live_call_id}};
+        const HttpReply reply = http_exchange(current_port(), L"POST", L"/v1/live/mute", body.dump(), false, {});
+        const auto parsed = media::json::try_parse(reply.body.empty() ? "{}" : reply.body);
+        const bool ok = reply.status == 200 && parsed.is_object() && parsed.value("ok", false);
+        nlohmann::json ack{{"kind", "ack"}, {"ok", ok}};
+        if (!ok)
+            ack["error"] = parsed.is_object() ? parsed.value("error", reply.error) : reply.error;
+        return with_request(std::move(ack), message);
+    }
+
+    if (kind == "liveVideo") {
+        if (current_port() <= 0)
+            return with_request({{"kind", "ack"}, {"ok", false}, {"error", "agent is not connected"}}, message);
+        nlohmann::json body{
+            {"video", message.value("video", std::string{})},
+            {"input", message.value("input", std::string{})},
+            {"call_id", g_live_call_id},
+        };
+        const HttpReply reply = http_exchange(current_port(), L"POST", L"/v1/live/video", body.dump(), false, {});
+        const auto parsed = media::json::try_parse(reply.body.empty() ? "{}" : reply.body);
+        const bool ok = reply.status == 200 && parsed.is_object() && parsed.value("ok", false);
+        if (ok) {
+            const HttpReply status = http_exchange(current_port(), L"GET", L"/v1/live/status", {}, false, {});
+            const auto st = media::json::try_parse(status.body.empty() ? "{}" : status.body);
+            if (st.is_object()) {
+                std::lock_guard lock(g_live_meta_mu);
+                if (st.contains("call_id") && st["call_id"].is_string())
+                    g_live_call_id = st["call_id"].get<std::string>();
+                if (st.contains("tab_generation") && st["tab_generation"].is_number_unsigned())
+                    g_live_tab_gen = st["tab_generation"].get<std::uint64_t>();
+            }
+        }
+        nlohmann::json ack{{"kind", "ack"}, {"ok", ok}};
+        if (!ok)
+            ack["error"] = parsed.is_object() ? parsed.value("error", reply.error) : reply.error;
+        return with_request(std::move(ack), message);
+    }
+
+    if (kind == "liveFrame") {
+        if (current_port() <= 0)
+            return with_request({{"kind", "ack"}, {"ok", false}, {"error", "agent is not connected"}}, message);
+        const std::string image = message.value("image", std::string{});
+        std::uint64_t seq = 0;
+        if (message.contains("seq") && message["seq"].is_number())
+            seq = message["seq"].get<std::uint64_t>();
+        bool start_worker = false;
+        {
+            std::lock_guard lock(g_frame_mu);
+            if (seq == 0)
+                seq = ++g_frame_seq;
+            g_frame_pending = image;
+            g_frame_seq = seq;
+            if (!g_frame_busy) {
+                g_frame_busy = true;
+                start_worker = true;
+            }
+        }
+        if (start_worker) {
+            std::thread([] {
+                for (;;) {
+                    std::string image;
+                    std::uint64_t seq = 0;
+                    std::string call_id;
+                    std::uint64_t generation = 0;
+                    {
+                        std::lock_guard lock(g_frame_mu);
+                        if (g_frame_pending.empty()) {
+                            g_frame_busy = false;
+                            return;
+                        }
+                        image = std::move(g_frame_pending);
+                        g_frame_pending.clear();
+                        seq = g_frame_seq;
+                    }
+                    {
+                        std::lock_guard lock(g_live_meta_mu);
+                        call_id = g_live_call_id;
+                        generation = g_live_tab_gen;
+                    }
+                    if (current_port() <= 0)
+                        continue;
+                    nlohmann::json body{
+                        {"image", image},
+                        {"call_id", call_id},
+                        {"generation", generation},
+                        {"seq", seq},
+                    };
+                    http_exchange(current_port(), L"POST", L"/v1/live/frame", body.dump(), false, {});
+                }
+            }).detach();
+        }
+        return with_request({{"kind", "ack"}, {"ok", true}}, message);
+    }
+
     if (kind == "realtimePushToTalk") {
         std::string err;
         if (ensure_agent(err)) {
@@ -2297,14 +2624,7 @@ nlohmann::json handle_chrome_chat(const nlohmann::json& message)
 
     if (kind == "stop") {
         g_agent.cancel.store(true);
-        HINTERNET request = nullptr;
-        {
-            std::lock_guard lock(g_agent.mu);
-            request = g_agent.stream_request;
-            g_agent.stream_request = nullptr;
-        }
-        if (request)
-            ::WinHttpCloseHandle(request);
+        g_agent.stream_cancel.store(true);
         if (current_port() > 0)
             http_exchange(current_port(), L"POST", L"/v1/chat/consent",
                           "{\"cancel\":true}", false, {});
@@ -2320,6 +2640,15 @@ nlohmann::json handle_chrome_chat(const nlohmann::json& message)
                 {"error", "empty prompt"},
             }, message);
         }
+        if (g_turn_busy.exchange(true)) {
+            return with_request({
+                {"kind", "ack"},
+                {"ok", false},
+                {"error", "a chat turn is already running"},
+            }, message);
+        }
+        g_agent.cancel.store(false);
+        g_agent.stream_cancel.store(false);
         {
             std::lock_guard lock(g_agent.mu);
             ++g_agent.inflight;
@@ -2330,7 +2659,8 @@ nlohmann::json handle_chrome_chat(const nlohmann::json& message)
 
     return with_request({
         {"kind", "ack"},
-        {"ok", true},
+        {"ok", false},
+        {"error", "unknown message"},
     }, message);
 }
 
