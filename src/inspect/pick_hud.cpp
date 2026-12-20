@@ -37,7 +37,7 @@ void ensure_class_registered()
     wc.lpfnWndProc   = pick_hud_proc;
     wc.hInstance     = ::GetModuleHandleW(nullptr);
     wc.lpszClassName = kClass;
-    wc.hCursor       = ::LoadCursor(nullptr, IDC_ARROW);
+    wc.hCursor       = ::LoadCursor(nullptr, IDC_CROSS);
     ::RegisterClassExW(&wc);
     registered = true;
 }

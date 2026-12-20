@@ -328,7 +328,9 @@ HttpReply http_exchange(int port, const wchar_t* method, const wchar_t* path,
         return reply;
     }
     const bool long_read = stream || hold != nullptr;
-    ::WinHttpSetTimeouts(session, 4000, 4000, 15000, long_read ? 5000 : 15000);
+    const bool pick_wait = std::wstring_view(path) == L"/v1/live/pick";
+    ::WinHttpSetTimeouts(session, 4000, 4000, 15000,
+                         pick_wait ? 120000 : (long_read ? 5000 : 15000));
     HINTERNET connect = ::WinHttpConnect(session, L"127.0.0.1", static_cast<INTERNET_PORT>(port), 0);
     if (!connect) {
         ::WinHttpCloseHandle(session);
@@ -2334,6 +2336,28 @@ nlohmann::json handle_chrome_chat(const nlohmann::json& message)
             if (parsed.is_object())
                 push_event("livePreview", nlohmann::json::array({parsed}));
         }
+        return with_request({{"kind", "ack"}, {"ok", reply.status == 200}}, message);
+    }
+
+    if (kind == "livePick") {
+        std::string err;
+        if (!ensure_agent(err)) {
+            push_event("livePick", nlohmann::json::array({
+                {{"cancelled", true}, {"error", err}},
+            }));
+            return with_request({{"kind", "ack"}, {"ok", false}, {"error", err}}, message);
+        }
+        const HttpReply reply = http_exchange(current_port(), L"POST", L"/v1/live/pick",
+                                               "{}", false, {});
+        nlohmann::json payload{{"cancelled", true}};
+        if (reply.status == 200) {
+            const auto parsed = media::json::try_parse(reply.body.empty() ? "{}" : reply.body);
+            if (parsed.is_object())
+                payload = parsed;
+        } else if (!reply.error.empty()) {
+            payload["error"] = reply.error;
+        }
+        push_event("livePick", nlohmann::json::array({std::move(payload)}));
         return with_request({{"kind", "ack"}, {"ok", reply.status == 200}}, message);
     }
 

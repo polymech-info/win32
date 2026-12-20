@@ -58,7 +58,7 @@ void ensure_class_registered() {
     wc.lpfnWndProc   = overlay_proc;
     wc.hInstance     = ::GetModuleHandleW(nullptr);
     wc.lpszClassName = kClass;
-    wc.hCursor       = ::LoadCursor(nullptr, IDC_ARROW);
+    wc.hCursor       = ::LoadCursor(nullptr, IDC_CROSS);
     ::RegisterClassExW(&wc);
     registered = true;
 }
@@ -172,7 +172,7 @@ void ensure_line_class_registered() {
     wc.lpfnWndProc   = line_overlay_proc;
     wc.hInstance     = ::GetModuleHandleW(nullptr);
     wc.lpszClassName = kLineClass;
-    wc.hCursor       = ::LoadCursor(nullptr, IDC_ARROW);
+    wc.hCursor       = ::LoadCursor(nullptr, IDC_CROSS);
     ::RegisterClassExW(&wc);
     registered = true;
 }
@@ -306,7 +306,7 @@ void ensure_measure_class_registered() {
     wc.lpfnWndProc   = measure_overlay_proc;
     wc.hInstance     = ::GetModuleHandleW(nullptr);
     wc.lpszClassName = L"PmMeasureOverlay";
-    wc.hCursor       = ::LoadCursor(nullptr, IDC_ARROW);
+    wc.hCursor       = ::LoadCursor(nullptr, IDC_CROSS);
     ::RegisterClassExW(&wc);
     registered = true;
 }

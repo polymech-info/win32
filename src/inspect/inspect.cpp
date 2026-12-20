@@ -77,6 +77,39 @@ struct ThreadDpiPerMonitorScope {
     ThreadDpiPerMonitorScope& operator=(const ThreadDpiPerMonitorScope&) = delete;
 };
 
+// Overlay and HUD are HTTRANSPARENT, so the window under the cursor still owns
+// WM_SETCURSOR (I-beam, hand, resize). Replace those system cursors for the
+// pick session and restore them on every exit path.
+struct PickCursorGuard {
+    bool active = false;
+
+    PickCursorGuard() noexcept {
+        // tanit-cli compiles without UNICODE, so IDC_CROSS is LPSTR while LoadCursorW wants LPCWSTR.
+        const HCURSOR pick = ::LoadCursorW(nullptr, MAKEINTRESOURCEW(32515));
+        if (!pick) return;
+        static constexpr DWORD kIds[] = {
+            32512, 32513, 32515, 32516,             // NORMAL, IBEAM, CROSS, UP
+            32642, 32643, 32644, 32645, 32646,      // size cursors
+            32648, 32649, 32650, 32651,             // NO, HAND, APPSTARTING, HELP
+        };
+        for (DWORD id : kIds) {
+            // CopyCursor is a winuser.h macro around CopyIcon; ::CopyCursor does not compile.
+            if (HCURSOR copy = CopyCursor(pick))
+                ::SetSystemCursor(copy, id);
+        }
+        ::SetCursor(pick);
+        active = true;
+    }
+
+    ~PickCursorGuard() {
+        if (active)
+            ::SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
+    }
+
+    PickCursorGuard(const PickCursorGuard&) = delete;
+    PickCursorGuard& operator=(const PickCursorGuard&) = delete;
+};
+
 // ─────────────────────────────────────────────────────────────────────────────
 // WindowFromPointEx — ported from ref/winspy/WindowFromPointEx.c
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2823,6 +2856,7 @@ bool get_foreground_window(ForegroundWindow& out, std::string& err) {
 bool pick_window(const PickOptions& opts, PickResult& out, std::string& err) {
     // Keep hook, UIA, window bounds, and overlay placement in the same coordinate space.
     ThreadDpiPerMonitorScope dpi_scope;
+    PickCursorGuard cursor_guard;
 
     const HRESULT coi = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     const bool need_uninit = (coi == S_OK || coi == S_FALSE);
