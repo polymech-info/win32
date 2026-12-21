@@ -19,6 +19,11 @@
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <winhttp.h>
+#include <winioctl.h>
+
+#ifndef IO_REPARSE_TAG_APPEXECLINK
+#define IO_REPARSE_TAG_APPEXECLINK (0x8000001BL)
+#endif
 #include "agent_connection.hpp"
 
 #include <algorithm>
@@ -484,6 +489,70 @@ bool path_under_windowsapps(std::wstring path)
     return path.find(L"\\windowsapps\\") != std::wstring::npos;
 }
 
+// Store installs launch tanit-cli.exe through the 0-byte App Execution Alias.
+// QueryFullProcessImageName reports the packaged WindowsApps path instead.
+std::wstring resolve_store_cli_alias(const std::wstring& path)
+{
+    if (path.empty())
+        return path;
+    const HANDLE file = ::CreateFileW(
+        path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        return path;
+
+    std::vector<BYTE> buffer(MAXIMUM_REPARSE_DATA_BUFFER_SIZE);
+    DWORD returned = 0;
+    const BOOL ok = ::DeviceIoControl(
+        file, FSCTL_GET_REPARSE_POINT, nullptr, 0, buffer.data(),
+        static_cast<DWORD>(buffer.size()), &returned, nullptr);
+    ::CloseHandle(file);
+    if (!ok || returned < 12)
+        return path;
+
+    const auto* raw = buffer.data();
+    const ULONG tag = *reinterpret_cast<const ULONG*>(raw);
+    const USHORT data_len = *reinterpret_cast<const USHORT*>(raw + 4);
+    if (tag != IO_REPARSE_TAG_APPEXECLINK || data_len < 6
+        || static_cast<DWORD>(8) + data_len > returned)
+        return path;
+    const ULONG version = *reinterpret_cast<const ULONG*>(raw + 8);
+    if (version != 3)
+        return path;
+
+    const auto* cursor = reinterpret_cast<const wchar_t*>(raw + 12);
+    const auto* end = reinterpret_cast<const wchar_t*>(raw + 8 + data_len);
+    std::wstring exe;
+    while (cursor < end && *cursor) {
+        const wchar_t* start = cursor;
+        while (cursor < end && *cursor)
+            ++cursor;
+        std::wstring item(start, cursor);
+        if (cursor < end)
+            ++cursor;
+        std::wstring folded = item;
+        for (wchar_t& c : folded) {
+            if (c >= L'A' && c <= L'Z')
+                c = static_cast<wchar_t>(c - L'A' + L'a');
+        }
+        if (folded.size() >= 4 && folded.ends_with(L".exe")
+            && folded.find(L'\\') != std::wstring::npos)
+            exe = std::move(item);
+    }
+    return exe.empty() ? path : exe;
+}
+
+bool cli_images_match(const std::wstring& listener, const std::wstring& selected)
+{
+    std::error_code ec;
+    if (std::filesystem::equivalent(listener, selected, ec) && !ec)
+        return true;
+    ec.clear();
+    return std::filesystem::equivalent(
+               resolve_store_cli_alias(listener), resolve_store_cli_alias(selected), ec)
+        && !ec;
+}
+
 // The extension keeps the folder in chrome.storage. The host only remembers
 // the last path it was given, for this process. Nothing is written beside the
 // host or under the Tanit config directory.
@@ -923,9 +992,8 @@ bool connect_existing(const connection::Settings& settings, std::string& error)
     }
     std::wstring image(32768, L'\0');
     DWORD size = static_cast<DWORD>(image.size());
-    std::error_code ec;
     if (!::QueryFullProcessImageNameW(process.get(), 0, image.data(), &size)
-        || !std::filesystem::equivalent(image.substr(0, size), settings.executable, ec)) {
+        || !cli_images_match(image.substr(0, size), settings.executable)) {
         error = "The listener does not match the selected Tanit CLI. Check the CLI folder and port.";
         return false;
     }

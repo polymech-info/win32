@@ -1,4 +1,5 @@
 #include "app_use.hpp"
+#include "app_hud.hpp"
 #include "process/process_helpers.hpp"
 #include "win/context/context_store.hpp"
 
@@ -7,9 +8,15 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
 #include <cwctype>
 #include <sstream>
 #include <thread>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include <tlhelp32.h>
 
 namespace media {
 namespace assistant {
@@ -25,17 +32,53 @@ std::string winerr(const char* what) {
 struct FindPidWindowCtx {
     DWORD pid = 0;
     HWND hwnd = nullptr;
+    DWORD found_pid = 0;
+    LONG area = 0;
+    const std::unordered_set<DWORD>* pids = nullptr;
 };
+
+void collect_process_tree(DWORD root, std::unordered_set<DWORD>& pids) {
+    pids.clear();
+    if (!root) return;
+    pids.insert(root);
+    HANDLE snap = ::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    std::vector<std::pair<DWORD, DWORD>> edges;
+    if (::Process32FirstW(snap, &pe)) {
+        do {
+            edges.push_back({pe.th32ProcessID, pe.th32ParentProcessID});
+        } while (::Process32NextW(snap, &pe));
+    }
+    ::CloseHandle(snap);
+    bool grew = true;
+    while (grew) {
+        grew = false;
+        for (const auto& edge : edges) {
+            if (pids.count(edge.second) && !pids.count(edge.first)) {
+                pids.insert(edge.first);
+                grew = true;
+            }
+        }
+    }
+}
 
 BOOL CALLBACK enum_pid_window(HWND hwnd, LPARAM lp) {
     auto* ctx = reinterpret_cast<FindPidWindowCtx*>(lp);
     DWORD pid = 0;
     ::GetWindowThreadProcessId(hwnd, &pid);
-    if (pid == ctx->pid && ::IsWindowVisible(hwnd)) {
+    const bool match = ctx->pids ? ctx->pids->count(pid) != 0 : pid == ctx->pid;
+    if (match && ::IsWindowVisible(hwnd)) {
         RECT r{};
         if (::GetWindowRect(hwnd, &r) && r.right > r.left && r.bottom > r.top) {
-            ctx->hwnd = hwnd;
-            return FALSE;
+            if (r.left <= -32000 || r.top <= -32000) return TRUE;
+            const LONG area = static_cast<LONG>(r.right - r.left) * static_cast<LONG>(r.bottom - r.top);
+            if (!ctx->hwnd || area > ctx->area) {
+                ctx->hwnd = hwnd;
+                ctx->found_pid = pid;
+                ctx->area = area;
+            }
         }
     }
     return TRUE;
@@ -124,17 +167,27 @@ BOOL CALLBACK enum_matching_window(HWND hwnd, LPARAM lp) {
     return TRUE; // keep enumerating; we rank after EnumWindows returns
 }
 
-HWND wait_for_main_window(DWORD pid, int wait_ms) {
+struct WaitWindowResult {
+    HWND hwnd = nullptr;
+    DWORD pid = 0;
+};
+
+// Packaged Win32 apps such as Windows 11 Notepad often return a stub PID from
+// CreateProcess while the visible window belongs to a descendant process.
+WaitWindowResult wait_for_main_window(DWORD pid, int wait_ms) {
     const auto deadline = std::chrono::steady_clock::now() +
         std::chrono::milliseconds(wait_ms > 0 ? wait_ms : 0);
-    FindPidWindowCtx ctx{pid, nullptr};
     do {
-        ctx.hwnd = nullptr;
+        std::unordered_set<DWORD> pids;
+        collect_process_tree(pid, pids);
+        FindPidWindowCtx ctx;
+        ctx.pid = pid;
+        ctx.pids = &pids;
         ::EnumWindows(enum_pid_window, reinterpret_cast<LPARAM>(&ctx));
-        if (ctx.hwnd) return ctx.hwnd;
+        if (ctx.hwnd) return WaitWindowResult{ctx.hwnd, ctx.found_pid ? ctx.found_pid : pid};
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     } while (std::chrono::steady_clock::now() < deadline);
-    return nullptr;
+    return {};
 }
 
 // Set TRUE for VK codes whose physical scancode carries the E0 (extended) prefix.
@@ -207,6 +260,9 @@ WORD vk_from_key(std::wstring key) {
     if (key == L"delete" || key == L"del") return VK_DELETE;
     if (key == L"home") return VK_HOME;
     if (key == L"end") return VK_END;
+    if (key == L"insert" || key == L"ins") return VK_INSERT;
+    if (key == L"pageup" || key == L"pgup" || key == L"prior") return VK_PRIOR;
+    if (key == L"pagedown" || key == L"pgdn" || key == L"next") return VK_NEXT;
     if (key == L"left") return VK_LEFT;
     if (key == L"right") return VK_RIGHT;
     if (key == L"up") return VK_UP;
@@ -285,7 +341,39 @@ bool open_app(const LaunchOptions& opts, LaunchResult& out, std::string& err) {
     }
     out.pid = pi.dwProcessId;
     ::CloseHandle(pi.hThread);
-    out.hwnd = wait_for_main_window(out.pid, opts.wait_ms);
+    const WaitWindowResult found = wait_for_main_window(out.pid, opts.wait_ms);
+    out.hwnd = found.hwnd;
+    if (found.pid) out.pid = found.pid;
+    if (!out.hwnd && opts.wait_ms > 0) {
+        // Single-instance / packaged apps can hand the file to an already
+        // running process. The stub PID then has no window of its own.
+        std::wstring process_name = opts.exe;
+        const auto slash = process_name.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) process_name = process_name.substr(slash + 1);
+        std::wstring title;
+        if (!opts.args.empty()) {
+            std::wstring arg = opts.args;
+            while (!arg.empty() && (arg.front() == L' ' || arg.front() == L'"')) arg.erase(arg.begin());
+            while (!arg.empty() && (arg.back() == L' ' || arg.back() == L'"')) arg.pop_back();
+            const auto arg_slash = arg.find_last_of(L"\\/");
+            title = arg_slash == std::wstring::npos ? arg : arg.substr(arg_slash + 1);
+        }
+        const auto deadline = std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(opts.wait_ms);
+        do {
+            FindWindowOptions fopts;
+            fopts.process_name = process_name;
+            fopts.title_contains = title;
+            FindWindowResult existing;
+            std::string ferr;
+            if (find_window_ex(fopts, existing, ferr) && existing.hwnd) {
+                out.hwnd = existing.hwnd;
+                out.pid = existing.pid;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        } while (std::chrono::steady_clock::now() < deadline);
+    }
     if (out.hwnd) {
         if (opts.w > 0 && opts.h > 0) {
             ::SetWindowPos(out.hwnd, nullptr, opts.x, opts.y,
@@ -297,7 +385,8 @@ bool open_app(const LaunchOptions& opts, LaunchResult& out, std::string& err) {
                 ::SetWindowPos(out.hwnd, nullptr, opts.x, opts.y, r.right - r.left, r.bottom - r.top,
                                SWP_NOZORDER | SWP_NOACTIVATE);
         }
-        ::SetForegroundWindow(out.hwnd);
+        std::string aerr;
+        activate_window(out.hwnd, aerr);
     }
     ::CloseHandle(pi.hProcess);
     return true;
@@ -360,6 +449,7 @@ bool move_mouse(int x, int y, std::string& err) {
         in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
         ::SendInput(1, &in, sizeof(INPUT));
     }
+    app_hud::note_pointer(x, y);
     return true;
 }
 
@@ -396,7 +486,26 @@ bool smooth_move(int x, int y, int duration_ms, std::string& err) {
     return true;
 }
 
+void hud_enable(bool on, const std::wstring& label) {
+    app_hud::configure(on, media::process::narrow_utf8(label));
+    if (on) app_hud::begin();
+    else app_hud::end();
+}
+
+void hud_set_target(int x, int y, int w, int h) {
+    RECT r{x, y, x + w, y + h};
+    app_hud::set_target(r);
+}
+
 bool click_point(int x, int y, const std::wstring& button, int count, bool virtual_click, std::string& err) {
+    if (!app_hud::enabled()) {
+        if (const char* env = std::getenv("PM_APP_USE_HUD")) {
+            if (env[0] == '1' || env[0] == 't' || env[0] == 'T' || env[0] == 'y' || env[0] == 'Y') {
+                app_hud::configure(true);
+                app_hud::begin();
+            }
+        }
+    }
     POINT pt{x, y};
     HWND hwnd = ::WindowFromPoint(pt);
     UINT down_msg = WM_LBUTTONDOWN;
@@ -428,9 +537,16 @@ bool click_point(int x, int y, const std::wstring& button, int count, bool virtu
             ::PostMessageW(hwnd, down_msg, down_wparam, lp);
             ::PostMessageW(hwnd, up_msg, 0, lp);
         }
+        app_hud::note_pointer(x, y);
         return true;
     }
-    if (hwnd) ::SetForegroundWindow(::GetAncestor(hwnd, GA_ROOT));
+    if (hwnd) {
+        std::string aerr;
+        if (!activate_window(::GetAncestor(hwnd, GA_ROOT), aerr)) {
+            err = aerr;
+            return false;
+        }
+    }
     // Animate the cursor to the click target so the destination app receives WM_MOUSEMOVE for
     // intermediate positions. Apps with hover-driven UI (tooltips, custom highlights, drag preview)
     // miss state transitions otherwise; some sticky-button widgets simply don't register a click
@@ -452,6 +568,7 @@ bool click_point(int x, int y, const std::wstring& button, int count, bool virtu
         err = winerr("SendInput(click)");
         return false;
     }
+    app_hud::note_pointer(x, y);
     return true;
 }
 
@@ -638,11 +755,8 @@ bool click_in_window(HWND hwnd, int rx, int ry, const std::wstring& button,
     // after the window is moved/restored. Mirrors the capture-side rrect= model
     // emitted by `assistant pick`.
     if (activate) {
-        std::string aerr;
-        if (!activate_window(hwnd, aerr)) {
-            // Non-fatal: a background click can still land; surface as a warning
-            // only if the subsequent click fails.
-        }
+        if (!activate_window(hwnd, err))
+            return false;
     }
     RECT wr{};
     if (!::GetWindowRect(hwnd, &wr)) {
@@ -691,44 +805,56 @@ bool find_window(DWORD pid, HWND hwnd, const std::wstring& title_contains, HWND&
     return true;
 }
 
+static bool send_type_inputs(std::vector<INPUT>& in, std::string& err) {
+    if (in.empty()) return true;
+    if (::SendInput(static_cast<UINT>(in.size()), in.data(), sizeof(INPUT)) != in.size()) {
+        err = winerr("SendInput(type)");
+        return false;
+    }
+    in.clear();
+    return true;
+}
+
 bool type_text(const std::wstring& text, std::string& err) {
     // Some controls (WordPad RichEdit, classic single-line edits) ignore the
     // Unicode line-feed code point; they want a real VK_RETURN keystroke.
     // Special-case '\n' and '\r' so multi-line app_type calls actually work.
     // A '\r\n' pair is collapsed into one VK_RETURN.
-    std::vector<INPUT> in;
-    in.reserve(text.size() * 2);
-    auto push_unicode = [&](wchar_t c) {
-        INPUT k{};
-        k.type = INPUT_KEYBOARD;
-        k.ki.wScan = c;
-        k.ki.dwFlags = KEYEVENTF_UNICODE;
-        in.push_back(k);
-        k.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
-        in.push_back(k);
+    //
+    // Send one character at a time, with a short pause after each key.
+    // Windows 11 Notepad drops or rewrites KEYEVENTF_UNICODE events that
+    // arrive immediately after a space: "hello world" landed as
+    // "hello ddddd". A 1 ms gap is enough for the same string to land
+    // intact. Space itself is a real VK_SPACE keystroke, matching tab/return.
+    auto send_vk = [&](WORD vk) {
+        std::vector<INPUT> in;
+        key_input(in, vk, false);
+        key_input(in, vk, true);
+        return send_type_inputs(in, err);
     };
-    auto push_vk = [&](WORD vk) {
-        INPUT k{};
-        k.type = INPUT_KEYBOARD;
-        k.ki.wVk = vk;
-        in.push_back(k);
-        k.ki.dwFlags = KEYEVENTF_KEYUP;
-        in.push_back(k);
+    auto send_unicode = [&](wchar_t c) {
+        INPUT k[2]{};
+        k[0].type = INPUT_KEYBOARD;
+        k[0].ki.wScan = c;
+        k[0].ki.dwFlags = KEYEVENTF_UNICODE;
+        k[1] = k[0];
+        k[1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+        std::vector<INPUT> in{k[0], k[1]};
+        return send_type_inputs(in, err);
     };
     for (size_t i = 0; i < text.size(); ++i) {
         const wchar_t c = text[i];
         if (c == L'\r' || c == L'\n') {
-            push_vk(VK_RETURN);
+            if (!send_vk(VK_RETURN)) return false;
             if (c == L'\r' && i + 1 < text.size() && text[i + 1] == L'\n') ++i;
         } else if (c == L'\t') {
-            push_vk(VK_TAB);
-        } else {
-            push_unicode(c);
+            if (!send_vk(VK_TAB)) return false;
+        } else if (c == L' ') {
+            if (!send_vk(VK_SPACE)) return false;
+        } else if (!send_unicode(c)) {
+            return false;
         }
-    }
-    if (!in.empty() && ::SendInput(static_cast<UINT>(in.size()), in.data(), sizeof(INPUT)) != in.size()) {
-        err = winerr("SendInput(type)");
-        return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
     return true;
 }
@@ -964,36 +1090,34 @@ int score_element_match(
         else return 0;  // Control type is a hard filter if specified
     }
 
-    // Automation ID match - highest priority (stable programmatic ID)
+    // Automation ID is an exact identity check when the caller supplied one.
     if (!selector.automation_id.empty()) {
-        const std::wstring lc_sel_auto = lower_ascii(selector.automation_id);
-        if (lc_auto == lc_sel_auto) score += 500;
-        else if (contains_ci(automation_id, selector.automation_id)) score += 300;
-        else if (!automation_id.empty()) score += 10;  // Has ID but doesn't match
+        if (lc_auto != lower_ascii(selector.automation_id)) return 0;
+        score += 500;
     }
 
-    // Name match - scored by quality
+    // Name is a hard filter when the caller supplied one.
     if (!selector.name.empty()) {
         const std::wstring lc_sel_name = lower_ascii(selector.name);
         if (lc_name == lc_sel_name) {
             score += 400;
         } else {
             const auto pos = lc_name.find(lc_sel_name);
-            if (pos != std::wstring::npos) {
-                if (is_word_boundary(lc_name, pos, lc_sel_name.size())) {
-                    score += 300;  // Clean word boundary match
-                } else if (pos == 0) {
-                    score += 200;  // Prefix match
-                } else {
-                    score += 100;  // Contains match
-                }
+            if (pos == std::wstring::npos) return 0;
+            if (is_word_boundary(lc_name, pos, lc_sel_name.size())) {
+                score += 300;  // Clean word boundary match
+            } else if (pos == 0) {
+                score += 200;  // Prefix match
+            } else {
+                score += 100;  // Contains match
             }
         }
     }
 
-    // Value match (for Edit, Document controls)
+    // Value is a hard filter when the caller supplied one.
     if (!selector.value.empty()) {
-        if (contains_ci(value, selector.value)) score += 80;
+        if (!contains_ci(value, selector.value)) return 0;
+        score += 80;
     }
 
     // Ref match - exact reference ID (highest possible score if matched)
@@ -1157,82 +1281,180 @@ bool find_window_ex(const FindWindowOptions& opts, FindWindowResult& out, std::s
     return true;
 }
 
+bool pid_in_tree(DWORD root, DWORD pid) {
+    if (!root || !pid) return false;
+    if (root == pid) return true;
+    std::unordered_set<DWORD> tree;
+    collect_process_tree(root, tree);
+    return tree.count(pid) != 0;
+}
+
+int count_close_matches(const CloseAppOptions& opts) {
+    struct Ctx {
+        const CloseAppOptions* opts = nullptr;
+        std::unordered_set<DWORD> pids;
+        int count = 0;
+    } ctx;
+    ctx.opts = &opts;
+    if (opts.pid)
+        collect_process_tree(opts.pid, ctx.pids);
+    ::EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<Ctx*>(lp);
+        if (!::IsWindowVisible(hwnd)) return TRUE;
+        DWORD pid = 0;
+        ::GetWindowThreadProcessId(hwnd, &pid);
+        if (!c->pids.empty() && !c->pids.count(pid)) return TRUE;
+        wchar_t title_buf[1024] = {};
+        ::GetWindowTextW(hwnd, title_buf, static_cast<int>(std::size(title_buf)));
+        const std::wstring title{title_buf};
+        if (title.empty() && c->pids.empty()) return TRUE;
+        if (!c->opts->title_contains.empty() && !contains_ci(title, c->opts->title_contains))
+            return TRUE;
+        if (!c->opts->process_contains.empty() &&
+            !contains_ci(get_process_name_from_pid(pid), c->opts->process_contains))
+            return TRUE;
+        RECT r{};
+        if (!::GetWindowRect(hwnd, &r) || r.right <= r.left || r.bottom <= r.top) return TRUE;
+        if (r.left <= -32000 || r.top <= -32000) return TRUE;
+        ++c->count;
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+    return ctx.count;
+}
+
 bool close_app(const CloseAppOptions& opts, CloseAppResult& out, std::string& err)
 {
-    // Resolve HWND: explicit > pid > title search.
-    HWND hwnd = opts.hwnd;
-    DWORD pid = opts.pid;
-
-    if (!hwnd) {
-        FindWindowCtx ctx;
-        ctx.pid   = opts.pid;
-        ctx.title = opts.title_contains;
-        ::EnumWindows([](HWND h, LPARAM lp) -> BOOL {
-            auto* c = reinterpret_cast<FindWindowCtx*>(lp);
-            if (!::IsWindowVisible(h)) return TRUE;
-            DWORD wp = 0;
-            ::GetWindowThreadProcessId(h, &wp);
-            if (c->pid && wp != c->pid) return TRUE;
-            if (!c->title.empty()) {
-                wchar_t buf[512] = {};
-                ::GetWindowTextW(h, buf, static_cast<int>(std::size(buf)));
-                if (!contains_ci(std::wstring(buf), c->title)) return TRUE;
-            }
-            RECT r{};
-            if (::GetWindowRect(h, &r) && r.right > r.left && r.bottom > r.top) {
-                c->found = h;
-                if (!c->pid) {
-                    ::GetWindowThreadProcessId(h, &wp);
-                    // store pid in hwnd slot for retrieval below
-                }
-                return FALSE;
-            }
-            return TRUE;
-        }, reinterpret_cast<LPARAM>(&ctx));
-        hwnd = ctx.found;
-    }
-
-    // Derive pid from hwnd if we still don't have it.
-    if (hwnd && !pid) {
-        ::GetWindowThreadProcessId(hwnd, &pid);
-    }
-
-    // Send WM_CLOSE.
-    if (hwnd) {
-        ::PostMessageW(hwnd, WM_CLOSE, 0, 0);
-    } else if (!pid) {
-        err = "no window or process to close";
+    out = {};
+    if (!opts.hwnd && !opts.pid && opts.title_contains.empty() && opts.process_contains.empty()) {
+        err = "close requires hwnd, pid, title, or process";
         return false;
     }
 
-    // Wait for process to exit.
-    const int wait = opts.wait_ms > 0 ? opts.wait_ms : 2000;
-    if (pid) {
-        HANDLE hProc = ::OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, pid);
-        if (hProc) {
-            const DWORD r = ::WaitForSingleObject(hProc, static_cast<DWORD>(wait));
-            if (r == WAIT_OBJECT_0) {
-                ::CloseHandle(hProc);
-                out.closed = true;
-                return true;
-            }
-            // Still running: force-kill if requested.
-            if (opts.force) {
-                ::TerminateProcess(hProc, 1);
-                out.killed = true;
-                out.closed = true;
-            }
-            ::CloseHandle(hProc);
-            if (!out.killed) {
-                err = "process did not exit within " + std::to_string(wait) + " ms";
+    HWND hwnd = opts.hwnd;
+    DWORD pid = opts.pid;
+
+    if (hwnd) {
+        if (!::IsWindow(hwnd)) {
+            err = "hwnd is not a valid window";
+            return false;
+        }
+        DWORD hwnd_pid = 0;
+        ::GetWindowThreadProcessId(hwnd, &hwnd_pid);
+        if (opts.pid && !pid_in_tree(opts.pid, hwnd_pid) && opts.pid != hwnd_pid) {
+            err = "hwnd does not belong to the requested pid";
+            return false;
+        }
+        pid = hwnd_pid;
+    } else {
+        if (!opts.pid) {
+            const int matches = count_close_matches(opts);
+            if (matches == 0) {
+                err = "no matching window to close";
                 return false;
             }
-            return true;
+            if (matches != 1) {
+                err = "close selector matched multiple windows; pass hwnd or pid";
+                return false;
+            }
+        }
+        if (opts.pid) {
+            const WaitWindowResult found = wait_for_main_window(opts.pid, 0);
+            hwnd = found.hwnd;
+            if (found.pid) pid = found.pid;
+        }
+        if (!hwnd) {
+            FindWindowOptions fwo;
+            fwo.pid = opts.pid;
+            fwo.title_contains = opts.title_contains;
+            fwo.process_name = opts.process_contains;
+            FindWindowResult found;
+            if (!find_window_ex(fwo, found, err)) {
+                if (opts.pid && opts.force) {
+                    HANDLE hProc = ::OpenProcess(PROCESS_TERMINATE, FALSE, opts.pid);
+                    if (!hProc) {
+                        err = "no window for pid and OpenProcess failed";
+                        return false;
+                    }
+                    const BOOL killed = ::TerminateProcess(hProc, 1);
+                    ::CloseHandle(hProc);
+                    if (!killed) {
+                        err = "TerminateProcess failed";
+                        return false;
+                    }
+                    out.killed = true;
+                    out.closed = true;
+                    return true;
+                }
+                if (err.empty()) err = "no matching window to close";
+                return false;
+            }
+            hwnd = found.hwnd;
+            pid = found.pid;
+        }
+        if (!opts.title_contains.empty() || !opts.process_contains.empty()) {
+            FindWindowResult check;
+            FindWindowOptions verify;
+            verify.hwnd = hwnd;
+            std::string verify_err;
+            if (find_window_ex(verify, check, verify_err)) {
+                if (!opts.title_contains.empty() && !contains_ci(check.title, opts.title_contains)) {
+                    err = "resolved window title does not match";
+                    return false;
+                }
+                if (!opts.process_contains.empty() && !contains_ci(check.process, opts.process_contains)) {
+                    err = "resolved window process does not match";
+                    return false;
+                }
+            }
         }
     }
-    // No pid or could not open — assume WM_CLOSE was sent successfully.
-    out.closed = true;
-    return true;
+
+    if (!hwnd) {
+        err = "no window to close";
+        return false;
+    }
+    if (!::PostMessageW(hwnd, WM_CLOSE, 0, 0)) {
+        err = winerr("PostMessage(WM_CLOSE)");
+        return false;
+    }
+
+    const int wait = opts.wait_ms > 0 ? opts.wait_ms : 2000;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait);
+    HANDLE hProc = pid ? ::OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, pid) : nullptr;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (!::IsWindow(hwnd)) {
+            if (hProc) ::CloseHandle(hProc);
+            out.closed = true;
+            return true;
+        }
+        if (hProc && ::WaitForSingleObject(hProc, 0) == WAIT_OBJECT_0) {
+            ::CloseHandle(hProc);
+            out.closed = true;
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+
+    if (opts.force && pid) {
+        HANDLE killer = hProc ? hProc : ::OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+        if (!killer) {
+            err = "window stayed open and OpenProcess failed";
+            return false;
+        }
+        const BOOL killed = ::TerminateProcess(killer, 1);
+        ::CloseHandle(killer);
+        hProc = nullptr;
+        if (!killed) {
+            err = "TerminateProcess failed";
+            return false;
+        }
+        out.killed = true;
+        out.closed = true;
+        return true;
+    }
+    if (hProc) ::CloseHandle(hProc);
+    err = "window did not close within " + std::to_string(wait) + " ms";
+    return false;
 }
 
 } // namespace app_use

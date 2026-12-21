@@ -7,11 +7,12 @@ dist\win-x64\tanit-cli.exe assistant app-inspect ...
 dist\win-x64\tanit-cli.exe assistant app-use ...
 ```
 
-The implementation is split into reusable library code under `src/win/assistant/`:
+The implementation is split into reusable library code under `packages/win32/src/inspect/`:
 
 - `app_inspect.*`: UI Automation window/element scanning and cropped JPEG screenshots.
 - `app_use.*`: app launch, activation, mouse, keyboard, hotkeys, clipboard, coordinate scaling.
 - `app_batch.*`: JSON action sequences that run in one process with per-step delays and wait/poll steps.
+- `app_hud.*`: opt-in desktop overlay that shows who is controlling the session, the pointer marker, and the current target border.
 
 Use `app-inspect` before using coordinates. Native apps often move across monitors, show first-run screens, or expose useful UIA elements that are more reliable than guessed positions.
 
@@ -44,7 +45,7 @@ Then query that cached tree:
 }
 ```
 
-And click by selector without re-reading the whole app:
+And click by selector. The live control is re-read immediately before the click:
 
 ```json
 {
@@ -54,7 +55,9 @@ And click by selector without re-reading the whole app:
 }
 ```
 
-The default LLM view is intentionally bounded: `actions` maps to buttons, menus, and editable controls with a default inspect limit of 160 and Markdown text values capped at 1200 characters. Use `view: "cells"` for spreadsheet-like apps. Use `view: "all"` or `format: "json"` only when the task needs exhaustive details, because those outputs can be large.
+The default LLM view is intentionally bounded: `actions` maps to buttons, menus, and editable controls with a default inspect limit of 160 and Markdown text values capped at 1200 characters. Use `view: "cells"` for spreadsheet-like apps. Use `view: "clickable"` when the next step is a named press: enabled, on-screen, named buttons, links, tabs, radios, checkboxes, switches, and menu items, with no edit values. Use `view: "all"` or `format: "json"` only when the task needs exhaustive details, because those outputs can be large.
+
+A selector click requires a unique match unless the caller passed a valid integer `nth`. `automation_id` and `ref` must match exactly; a bogus `ref` selects nothing. The target is re-read immediately before the click; if it moved, changed identity, or the center is covered, the click fails. When the control exposes `InvokePattern`, that path is used and a failed invoke does not fall back to a mouse click. The result reports `invoked` and `changed` when UIA state can be compared. `virtual: true` remains the optional PostMessage path. `app_click` accepts complete `x,y` or `xw,yw` pairs.
 
 For multi-step UI work, agents should batch the actual input sequence. A good agent pattern is:
 
@@ -106,6 +109,14 @@ Inspect by process name:
 dist\win-x64\tanit-cli.exe assistant app-inspect dump --process notepad.exe --json
 ```
 
+Ask for the narrow clickable view without changing the default dump:
+
+```powershell
+dist\win-x64\tanit-cli.exe assistant app-inspect dump --process notepad.exe --view clickable --json
+```
+
+`--view clickable` keeps enabled, on-screen, named buttons, links, tabs, radios, checkboxes, switches, and menu items. JSON windows include `"truncated": true` when the UIA walk hit its node cap. A named click against a truncated clickable dump fails, because an incomplete list cannot prove a name is unique. Omitting `--view` keeps the current exhaustive dump.
+
 Inspect as a compact Markdown tree for humans and LLMs:
 
 ```powershell
@@ -128,12 +139,12 @@ For virtualized grids such as LibreOffice Calc, `app-inspect` can probe visible 
 
 The JSON includes:
 
-- Window identity: `pid`, `hwnd`, `process`, `title`, `rect`.
-- Element identity: `index`, `name`, `controlType`, `automationId`, `className`, `frameworkId`.
-- Coordinates: `rect` and `center` in screen coordinates.
-- State: `enabled`, `offscreen`, `focused`, `keyboardFocusable`, `nativeHwnd`.
+- Window identity: `pid`, `hwnd`, `process`, `title`, `rect`, `frameRect`, `truncated`.
+- Element identity: `index`, `name`, `controlType`, `automationId`, `className`, `frameworkId`, `runtimeId`, `processStart`.
+- Coordinates: `rect` and `center` in screen coordinates. `rect` remains `GetWindowRect`; `frameRect` is the additive DWM visible frame.
+- State: `enabled`, `offscreen`, `focused`, `keyboardFocusable`, `password`, `nativeHwnd`, `toggleState`.
 - UIA pattern hints: `patterns.invoke`, `patterns.value`, `patterns.text`, `patterns.selectionItem`, `patterns.expandCollapse`, `patterns.scroll`.
-- Text/value fields when UIA exposes `ValuePattern` or `TextPattern`.
+- Text/value fields when UIA exposes `ValuePattern` or `TextPattern`. Password fields keep an empty `value`.
 
 Example element:
 
@@ -145,6 +156,7 @@ Example element:
   "enabled": true,
   "focused": false,
   "keyboardFocusable": true,
+  "password": false,
   "patterns": {
     "invoke": true,
     "value": false,
@@ -220,17 +232,28 @@ Right-click:
 dist\win-x64\tanit-cli.exe assistant app-use click --x 300 --y 240 --button right --json
 ```
 
-Type text into the focused control:
+Type text. Pass `--hwnd` / `--pid` from `open-app` so the keys go to that window:
 
 ```powershell
-dist\win-x64\tanit-cli.exe assistant app-use type --text "hello from pm-image" --json
+dist\win-x64\tanit-cli.exe assistant app-use type --text "hello from pm-image" --hwnd 123456 --pid 7890 --json
 ```
 
-Send a hotkey:
+Send a hotkey to the same target:
 
 ```powershell
-dist\win-x64\tanit-cli.exe assistant app-use hotkey --keys ctrl+s --json
+dist\win-x64\tanit-cli.exe assistant app-use hotkey --keys ctrl+s --hwnd 123456 --pid 7890 --json
+dist\win-x64\tanit-cli.exe assistant app-use hotkey --keys pageup --hwnd 123456 --json
 ```
+
+Untargeted CLI `type` / `hotkey` still go to the current foreground window, for interactive use. Tests and agents pass the hwnd/pid recorded from `open-app`.
+
+Close a window by the hwnd/pid from `open-app`. Empty selectors fail. Title or process without hwnd/pid must match exactly one window. `--force` terminates the resolved pid only if that window stays open:
+
+```powershell
+dist\win-x64\tanit-cli.exe assistant app-use close-app --hwnd 123456 --pid 7890 --wait-ms 3000 --json
+```
+
+Do not close Chrome with `--force` on a shared `chrome.exe` pid: that would kill the user's other Chrome windows. Close the recorded hwnd and wait for that window to disappear.
 
 Report cursor and screen dimensions:
 
@@ -244,6 +267,15 @@ Use scaled LLM/API coordinates:
 dist\win-x64\tanit-cli.exe assistant app-use cursor-position --api-width 1024 --api-height 768 --json
 dist\win-x64\tanit-cli.exe assistant app-use click --x 512 --y 384 --api-width 1024 --api-height 768 --json
 ```
+
+Show the controlled-by overlay while an action runs:
+
+```powershell
+dist\win-x64\tanit-cli.exe assistant app-use click --x 300 --y 240 --hud --json
+dist\win-x64\tanit-cli.exe assistant app-use batch --file .\scratch\steps.json --hud --hud-label "controlled by Tanit" --json
+```
+
+`--hud` is opt-in. The overlay reuses the existing desktop painters: an `OverlayHud` pill (`controlled by Tanit` by default), a click-through pointer marker, and a `HighlightOverlay` border around the current selector target. `PM_APP_USE_HUD=1` enables the same overlay. LLM `app_click` / `app_batch` accept `hud: true` and optional `hud_label`. Default sessions stay silent.
 
 ## Batch Actions
 
@@ -285,7 +317,7 @@ Batch JSON may be an array or an object with `steps`:
     },
     { "action": "type", "text": "hello\n" },
     { "action": "hotkey", "keys": "ctrl+s", "delayMs": 500 },
-    { "action": "hotkey", "keys": "alt+f4" }
+    { "action": "close", "force": true, "waitMs": 3000 }
   ]
 }
 ```
@@ -297,6 +329,9 @@ Important schema rules:
 - `optional: true` is supported on any step; with `--continue-on-error`, optional failed steps are reported but do not stop the batch.
 - `delayMs` waits after that step. `--default-delay-ms` applies when a step has no explicit `delayMs`.
 - `wait-element` and `click-element` accept `timeoutMs` and `intervalMs`.
+- A named `click-element` requires a unique match unless the step passed a valid integer `nth`. A supplied `ref` must match; it does not fall through to fuzzy scoring. The element is re-read immediately before the click. If it moved, changed identity, or the center is covered, the step fails. Invoke is used when the control exposes it; a failed invoke does not fall back to a mouse click. The step reports `invoked` and `changed`.
+- Top-level `"hud": true` shows the controlled-by overlay for the batch.
+- `close` / `close-app` uses the step hwnd/pid/title/process, or the current window from `open-app`. Empty close fails. Prefer this over `hotkey` `alt+f4`.
 
 Supported batch actions:
 
@@ -316,6 +351,7 @@ Supported batch actions:
 - `click-element`
 - `screenshot`
 - `wait`
+- `close`
 
 ## Batch Examples
 
@@ -337,7 +373,7 @@ Open Notepad, type, save, close:
     },
     { "action": "type", "text": "computer-use batch works" },
     { "action": "hotkey", "keys": "ctrl+s", "delayMs": 500 },
-    { "action": "hotkey", "keys": "alt+f4" }
+    { "action": "close", "force": true, "waitMs": 3000 }
   ]
 }
 ```
@@ -453,7 +489,10 @@ Pointer actions (`mouse-move`, `click`, `scroll`, `type`, `hotkey`) activate the
 
 Tools that take a target selector (`title` / `pid` / `hwnd` / `process` / `foreground`) and now run through this hardened activator BEFORE synthesising input or capturing pixels:
 
-- `app_click`, `app_drag`, `app_type`, `app_hotkey` (only when a selector is supplied; otherwise the current foreground is accepted, matching the prior contract).
+- `app_click`, `app_drag` when a selector is supplied.
+- LLM `app_type` and `app_hotkey` activate a selector or the session window from `app_open` / `app_inspect_dump`, and fail when neither is available. CLI `type` / `hotkey` activate when `--pid` / `--hwnd` / `--title` / `--process` is passed; untargeted CLI input still goes to the current foreground.
+- `app_close` / CLI `close-app` / batch `close` require hwnd, pid, title, process, or a current/session window. Foreground-only and empty close fail.
+- `click_point` itself now calls `activate_window` on the root HWND under the click point, and fails if that cannot be verified. Coordinate clicks no longer depend on a silent `SetForegroundWindow`.
 - `app_screenshot` when the target is resolved by window query. Default is `activate: true`; pass `"activate": false` to opt out of foregrounding (e.g. non-intrusive background polling). Full-screen / explicit-`rect` captures don't activate anything because there's no target window.
 - `app_batch` `activate` steps, every action that targets `current_hwnd`, and `open-app` (which also sets `current_hwnd`).
 
@@ -532,9 +571,71 @@ Build:
 npm run build:cpp
 ```
 
-## TODOs / Open Improvements
+## Todos, redesign, and adjustments
 
-Captured after the first round of live LLM agent runs (Notepad, Chrome, Calculator). Ordered by expected impact, not by effort. Re-evaluate before adding more LLM-facing tools.
+Compared with OpenSky’s Windows targeting path (`ref/opensky/docs/commands.md`, `app/controls/windows.js`, `app/controls/guard.js`, `app/pointer.js`). Tanit already has the richer inspect/act library: ranked window find, hardened `activate_window`, window-relative coordinates, drag paths, clipboard, batch wait/poll, UIA `set-value` / `set-checked` / `select-item`, and spreadsheet cell probing. The gaps below are about **whether a click or dump is still true at the moment it is used**.
+
+Work in this order: bugs first, then opt-in dump narrowing, then targeting redesign. Default dump shape, default inspect limits, and existing CLI/JSON fields stay as they are unless a caller asks for a narrower view.
+
+### Why
+
+A dump or a click is only useful if three things hold:
+
+1. The tree the agent saw is still the tree on screen.
+2. The named control is unique, visible, and still at that place.
+3. Input went to that control, and the result is observable.
+
+`app_inspect` can still return a large useful tree when asked. Selector clicks now re-read the live control, require a unique match unless the caller was explicit, and fail when the center is covered. A truncated dump, two buttons with the same name, or a layout change between dump and click used to still produce `ok: true`.
+
+OpenSky’s narrower map is a good **on-request** view for that second job. It is a bad replacement for the current dump: Calc cells, edit values, automation IDs, and Markdown trees are why our inspect path exists.
+
+### Bugs first
+
+These are correctness or safety bugs in the current contract. Fix them before adding views or tools.
+
+- [x] `vk_from_key` accepts `pageup` / `pagedown` / `insert` (and `pgup` / `pgdn` / `ins`). The extended-key table already treats `VK_PRIOR` / `VK_NEXT` / `VK_INSERT` as extended keys; the name map was the missing piece. `hotkey --keys pageup` previously failed as an unsupported key.
+- [x] `click_point` brings the HWND under the point forward with `activate_window`, and fails if that cannot be verified. Bare `SetForegroundWindow` can succeed while doing nothing, which is how input landed on the wrong app.
+- [x] `click_in_window` fails when `activate` is requested and `activate_window` fails. A background click is allowed only when the caller passed `activate: false`.
+- [x] `app_inspect` does not read Value/Text from a password field. The element stays in the dump so an agent can see that a password box is there; `value` is empty and JSON includes `"password": true`. A failed password-flag lookup is treated as a password field, so Value/Text stay unread. Clickable dumps skip value reads entirely.
+- [x] `open-app` waits for a visible window owned by the launched PID **or a descendant**. Windows 11 Notepad returns a stub PID from `CreateProcess`; the real `Notepad.exe` window is a child. The old wait returned `hwnd=0`, then `type` / `ctrl+s` landed on the previous foreground app. Launch now reports the window-owning PID and brings that window forward with `activate_window`. If the stub has no descendant window, launch also matches an already-running process by exe name and, when `--args` names a file, by that file name in the title.
+- [x] `type` sends one character per `SendInput`, emits space as `VK_SPACE`, and pauses 2 ms after each key. Windows 11 Notepad rewrote characters that arrived immediately after a space (`hello world` became `hello ddddd`), so `test:app-use` markers never saved.
+
+### Dump narrowing, on request, without breaking
+
+Default dumps stay exhaustive enough for the current CLI, Markdown, LLM `view: "actions"`, and Calc probing. Narrowing is an extra request, never a silent change of `--json`, `--md`, `view: "all"`, or `limit`.
+
+- [x] CLI: `assistant app-inspect dump ... --view clickable`.
+- [x] LLM: `app_inspect_dump` / `app_inspect_find` accept `view: "clickable"`.
+- [x] Clickable rows are the OpenSky-like set: enabled, on-screen, named button / link / tab / radio / checkbox / switch / menu item. No edit values, no password fields, no unnamed chrome.
+- [x] A clickable dump reports `truncated: true` when the walk hit its node cap. A named click against a truncated clickable dump fails; an incomplete list cannot prove a name is unique.
+- [x] Existing views keep their current filters and limits: LLM default `actions` (160), Markdown compact actionable set, `--controls all`, `--probe-cells`.
+- [x] Callers that omit the new view see the same fields and the same element set as today, plus the additive `"password"` and `"truncated"` flags.
+
+Do not drop `automationId`, `className`, `value`, cell probing, or window-relative centers from the default dump. Those are how current tests and agents target LibreOffice, Notepad, and Chrome.
+
+### Redesign / adjustments after the bugs
+
+- [x] Re-read the target immediately before a selector click: same window, same name/role, same bounds, center hit-test still lands on that control (walk up from Text/Image children). If it moved or is covered, fail; do not click the old center.
+- [x] Named selector clicks require a unique match unless the caller passed a valid integer `nth`. Two “Close” buttons are an error, not `nth: 0`. A bogus `ref` matches nothing.
+- [x] Prefer UIA `InvokePattern` for a verified button when the pattern is present. A failed invoke is an error and does not fall back to a mouse click. Keep `virtual: true` as the PostMessage path for plain Win32 controls.
+- [x] After a click or toggle, report whether UIA state changed when the control exposes it. Compare the same runtime id / identity, include toggle state, and poll briefly. If the control cannot be compared, `changed` is null and `changedUnknown` is true. Do not treat SendInput success as proof the UI changed. Do not auto-repeat the click.
+- [x] Toggle checks every HRESULT, treats indeterminate as neither on nor off, and fails if the final state is not the requested one.
+- [x] Markdown dumps keep Unicode and truncate on a character boundary.
+- [x] Element indexes are unique within a window dump.
+- [x] Opt-in feedback overlay: `--hud` / `hud: true` / `PM_APP_USE_HUD=1` shows `controlled by Tanit`, a pointer marker, and a border around the current selector target. Default sessions stay silent.
+- [x] Stable identity: dumps include UIA `runtimeId` plus `processStart`. The existing `ref` (`ControlType:name_hash:automation_id_hash:nth`) stays unchanged. A supplied `runtimeId` is an exact match.
+- [x] Inspect geometry: dump/screenshot paths apply a `PER_MONITOR_AWARE_V2` thread scope. Coordinates stay physical pixels.
+- [x] Maximized windows: `frameRect` reports `DWMWA_EXTENDED_FRAME_BOUNDS`. `rect` / `xw` / `yw` stay on `GetWindowRect`.
+- [x] Dump walks the UIA control tree with a node cap instead of `FindAll(TreeScope_Subtree)`, and dump runs on an MTA worker thread.
+- [x] Close and targeted input stay on the hwnd/pid from `open-app`. Empty and foreground-only close fail. Title/process close must match one window. Tests close by recorded hwnd/pid, and the Chrome suite opens a new window and closes that hwnd without `--force`.
+- [ ] Isolate UIA behind a killable helper process, as already sketched in `packages/llm.cpp/docs/llm-server.md`. A hung provider can still stall the MTA worker.
+- [ ] Mouse sharing, later and opt-in: restore the cursor after a click, wait if a button is held, optional `ClipCursor` pin. Default agent sessions can keep the current “leave the cursor on the target” behavior.
+
+Out of scope for this library: OpenSky’s voice bar, approval UI, numbered overlays, saved workflows, and live screen sharing. The reusable pieces from those features are uniqueness, state checks, and close-up screenshots; we already have element crops for the last one.
+
+## Earlier agent-run notes
+
+Captured after the first round of live LLM agent runs (Notepad, Chrome, Calculator). Ordered by expected impact, not by effort. Re-evaluate before adding more LLM-facing tools. Current work is listed in [Todos, redesign, and adjustments](#todos-redesign-and-adjustments).
 
 ### 1. Fix the `run` tool, not the agent
 
@@ -598,8 +699,8 @@ Direct JS tests (`test:app-use:notepad`, `:chrome`, `:calculator`, `:terminal`) 
 
 We already removed `alt+f4` from the agent suites because it could close the dev window. The fix was reactive.
 
-- [ ] Cleanup should only target windows by `pid` recorded from `open-app`, never by foreground.
-- [ ] Add a `assistant app-use close-pid --pid <pid>` helper so tests and agents have a safe close primitive.
+- [x] Cleanup targets windows by hwnd/pid recorded from `open-app`, never by foreground.
+- [x] `assistant app-use close-app --hwnd/--pid` is the close primitive. Empty and foreground-only close fail. Title/process must match one window. `--force` terminates only after that window stays open.
 
 ### 9. Make session caching visible to the agent
 

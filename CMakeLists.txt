@@ -30,7 +30,8 @@ target_link_libraries(pm-win32-lib PRIVATE
   ole32
   oleaut32
   user32
-  gdi32)
+  gdi32
+  dwmapi)
 target_compile_features(pm-win32-lib PUBLIC cxx_std_20)
 if(MSVC)
   target_compile_options(pm-win32-lib PRIVATE /W3 /utf-8 /EHsc)

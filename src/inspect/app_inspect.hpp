@@ -5,6 +5,7 @@
 #endif
 #include <windows.h>
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -29,6 +30,8 @@ struct ElementInfo {
     std::wstring automation_id;
     std::wstring class_name;
     std::wstring framework_id;
+    std::wstring runtime_id;
+    std::uint64_t process_start = 0;
     Rect rect;
     bool enabled = false;
     bool offscreen = false;
@@ -40,6 +43,9 @@ struct ElementInfo {
     bool has_selection_item = false;
     bool has_expand_collapse = false;
     bool has_scroll = false;
+    bool has_toggle = false;
+    bool password = false;
+    std::wstring toggle_state;
     int native_hwnd = 0;
 };
 
@@ -49,7 +55,9 @@ struct WindowDump {
     std::wstring process;
     std::wstring title;
     Rect rect;
+    Rect frame_rect; ///< Visible DWM frame; additive. `rect` stays GetWindowRect.
     std::vector<ElementInfo> elements;
+    bool truncated = false; ///< True when the UIA walk hit Query::limit.
 };
 
 struct Query {
@@ -60,6 +68,9 @@ struct Query {
     std::wstring title_contains;
     int limit = 500;
     bool probe_cells = false;
+    /// Empty keeps the current dump. `clickable` keeps enabled, on-screen,
+    /// named buttons / links / tabs / radios / checkboxes / switches / menu items.
+    std::wstring view;
 };
 
 struct MarkdownOptions {
@@ -113,5 +124,18 @@ bool dump_element_subtree(const Query& query,
                           const std::wstring& element_control_type,
                           const std::wstring& element_automation_id,
                           std::vector<WindowDump>& out, std::string& err);
+
+bool is_clickable_view(const Query& query);
+bool is_clickable_element(const ElementInfo& element);
+
+/// Invoke a UIA element found by name / control type / automation id.
+bool invoke_element(const Query& query,
+                    const std::wstring& element_name,
+                    const std::wstring& element_control_type,
+                    const std::wstring& element_automation_id,
+                    std::string& err);
+
+/// True when ElementFromPoint at (x,y), walking parents, still lands on @p element.
+bool point_hits_element(const ElementInfo& element, int x, int y, std::string& err);
 
 } // namespace media::assistant::app_inspect

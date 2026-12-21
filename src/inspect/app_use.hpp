@@ -111,7 +111,7 @@ bool activate_window(HWND hwnd, std::string& err);
 /// `hwnd=<root>:rrect=dx,dy,w,h` "follow" selector emitted by `assistant pick`:
 /// feed the picked (dx,dy) (+ half the element size for the center) back here to
 /// click a target that follows its window. When `activate` is true the window is
-/// brought to the foreground first.
+/// brought to the foreground first; a failed activation fails the click.
 bool click_in_window(HWND hwnd, int rx, int ry, const std::wstring& button,
                      int count, bool virtual_click, bool activate, std::string& err);
 
@@ -142,15 +142,18 @@ bool press_key(const std::wstring& key,
 bool set_clipboard_text(const std::wstring& text, std::string& err);
 bool get_clipboard_text(std::wstring& out, std::string& err);
 std::vector<std::wstring> split_keys(const std::wstring& spec);
+void hud_enable(bool on, const std::wstring& label = {});
+void hud_set_target(int x, int y, int w, int h);
 
 // ─── close_app ───────────────────────────────────────────────────────────────
 
 struct CloseAppOptions {
     HWND         hwnd            = nullptr; ///< Explicit window handle (takes precedence).
     DWORD        pid             = 0;       ///< Process id to close.
-    std::wstring title_contains;            ///< Fallback: find window by title substring.
+    std::wstring title_contains;            ///< Title substring. Unique unless hwnd/pid is also set.
+    std::wstring process_contains;          ///< Process-name substring. Unique unless hwnd/pid is also set.
     bool         force           = false;   ///< When true, TerminateProcess after WM_CLOSE fails.
-    int          wait_ms         = 2000;    ///< Timeout waiting for graceful exit (ms).
+    int          wait_ms         = 2000;    ///< Timeout waiting for the window or process to exit (ms).
 };
 
 struct CloseAppResult {
@@ -158,8 +161,10 @@ struct CloseAppResult {
     bool killed = false;   ///< Force-terminated (only set when opts.force=true and needed).
 };
 
-/// Send WM_CLOSE to a window (or process) and optionally wait for it to exit.
-/// With force=true: graceful WM_CLOSE first; TerminateProcess if still running after wait_ms.
+/// Send WM_CLOSE to a resolved window and wait until that window is gone.
+/// Requires hwnd, pid, title, or process. Empty and foreground-only selectors fail.
+/// Title/process without hwnd/pid must match exactly one window.
+/// With force=true: TerminateProcess on the resolved pid if the window is still open after wait_ms.
 bool close_app(const CloseAppOptions& opts, CloseAppResult& out, std::string& err);
 
 /// Element selector for stable UIA element targeting.
@@ -172,6 +177,7 @@ struct ElementSelector {
     std::wstring control_type;     // Control type (e.g., "Button", "Edit", "MenuItem")
     std::wstring automation_id;    // AutomationId property (exact or substring)
     std::wstring class_name;       // ClassName property
+    std::wstring runtime_id;       // UIA runtime id, exact match when supplied
     int nth = 0;                   // N-th match to select (0 = first)
     int min_score = 1;             // Minimum match score threshold (0-1000)
 };

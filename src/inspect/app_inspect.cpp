@@ -12,15 +12,21 @@
 #endif
 #include <uiautomation.h>
 #include <wincodec.h>
+#include <dwmapi.h>
+#include <oleauto.h>
 
 #include <algorithm>
 #include <cwctype>
 #include <cstdint>
 #include <set>
 #include <sstream>
+#include <thread>
+#include <utility>
+#include <vector>
 
 #pragma comment(lib, "uiautomationcore.lib")
 #pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "dwmapi.lib")
 
 namespace media {
 namespace assistant {
@@ -33,6 +39,31 @@ struct ComInit {
     ~ComInit() { if (SUCCEEDED(hr)) ::CoUninitialize(); }
 };
 
+struct ThreadDpiPerMonitorScope {
+    using SetContextFn = DPI_AWARENESS_CONTEXT (WINAPI*)(DPI_AWARENESS_CONTEXT);
+    SetContextFn set_context = nullptr;
+    DPI_AWARENESS_CONTEXT previous = nullptr;
+
+    ThreadDpiPerMonitorScope() noexcept {
+        const HMODULE user32 = ::GetModuleHandleW(L"user32.dll");
+        if (!user32) return;
+        set_context = reinterpret_cast<SetContextFn>(
+            ::GetProcAddress(user32, "SetThreadDpiAwarenessContext"));
+        if (!set_context) return;
+        previous = set_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        if (!previous)
+            previous = set_context(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
+    }
+    ~ThreadDpiPerMonitorScope() {
+        if (set_context && previous)
+            set_context(previous);
+    }
+    ThreadDpiPerMonitorScope(const ThreadDpiPerMonitorScope&) = delete;
+    ThreadDpiPerMonitorScope& operator=(const ThreadDpiPerMonitorScope&) = delete;
+};
+
+thread_local bool g_on_uia_worker = false;
+
 template<typename T>
 struct ComPtr {
     T* p = nullptr;
@@ -41,6 +72,14 @@ struct ComPtr {
     explicit ComPtr(T* v) : p(v) {}
     ComPtr(const ComPtr&) = delete;
     ComPtr& operator=(const ComPtr&) = delete;
+    ComPtr(ComPtr&& other) noexcept : p(std::exchange(other.p, nullptr)) {}
+    ComPtr& operator=(ComPtr&& other) noexcept {
+        if (this != &other) {
+            reset();
+            p = std::exchange(other.p, nullptr);
+        }
+        return *this;
+    }
     T** addr() noexcept { reset(); return &p; }
     T* operator->() const noexcept { return p; }
     explicit operator bool() const noexcept { return p != nullptr; }
@@ -195,14 +234,67 @@ int int_property(IUIAutomationElement* el, PROPERTYID id) {
     return out;
 }
 
+std::uint64_t process_start_of(DWORD pid) {
+    if (!pid) return 0;
+    HANDLE proc = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc) return 0;
+    FILETIME create{}, exit{}, kernel{}, user{};
+    const BOOL ok = ::GetProcessTimes(proc, &create, &exit, &kernel, &user);
+    ::CloseHandle(proc);
+    if (!ok) return 0;
+    ULARGE_INTEGER stamp{};
+    stamp.LowPart = create.dwLowDateTime;
+    stamp.HighPart = create.dwHighDateTime;
+    return stamp.QuadPart;
+}
+
+std::wstring runtime_id_of(IUIAutomationElement* el) {
+    if (!el) return {};
+    SAFEARRAY* sa = nullptr;
+    if (FAILED(el->GetRuntimeId(&sa)) || !sa) return {};
+    LONG lo = 0;
+    LONG hi = -1;
+    std::wstring out;
+    if (SUCCEEDED(::SafeArrayGetLBound(sa, 1, &lo)) && SUCCEEDED(::SafeArrayGetUBound(sa, 1, &hi))) {
+        for (LONG i = lo; i <= hi; ++i) {
+            int value = 0;
+            if (FAILED(::SafeArrayGetElement(sa, &i, &value))) break;
+            if (!out.empty()) out.push_back(L'.');
+            out += std::to_wstring(value);
+        }
+    }
+    ::SafeArrayDestroy(sa);
+    return out;
+}
+
+const wchar_t* toggle_state_name(ToggleState state) {
+    switch (state) {
+    case ToggleState_On: return L"on";
+    case ToggleState_Off: return L"off";
+    case ToggleState_Indeterminate: return L"indeterminate";
+    default: return L"";
+    }
+}
+
+Rect frame_rect_of(HWND hwnd, const Rect& fallback) {
+    RECT frame{};
+    if (hwnd && SUCCEEDED(::DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof(frame))) &&
+        frame.right > frame.left && frame.bottom > frame.top) {
+        return Rect{frame.left, frame.top, frame.right - frame.left, frame.bottom - frame.top};
+    }
+    return fallback;
+}
+
 ElementInfo read_element(IUIAutomationElement* el, HWND hwnd, DWORD pid,
-                         const std::wstring& process, const std::wstring& title, int index) {
+                         const std::wstring& process, const std::wstring& title, int index,
+                         bool skip_values = false) {
     ElementInfo e;
     e.index = index;
     e.hwnd = hwnd;
     e.pid = pid;
     e.process = process;
     e.window_title = title;
+    e.runtime_id = runtime_id_of(el);
 
     CONTROLTYPEID ct = 0;
     el->get_CurrentControlType(&ct);
@@ -226,16 +318,36 @@ ElementInfo read_element(IUIAutomationElement* el, HWND hwnd, DWORD pid,
     e.native_hwnd = int_property(el, UIA_NativeWindowHandlePropertyId);
     const int element_pid = int_property(el, UIA_ProcessIdPropertyId);
     if (element_pid > 0) e.pid = static_cast<DWORD>(element_pid);
+    e.process_start = process_start_of(e.pid);
     e.has_invoke = bool_property(el, UIA_IsInvokePatternAvailablePropertyId);
     e.has_value = bool_property(el, UIA_IsValuePatternAvailablePropertyId);
     e.has_text = bool_property(el, UIA_IsTextPatternAvailablePropertyId);
     e.has_selection_item = bool_property(el, UIA_IsSelectionItemPatternAvailablePropertyId);
     e.has_expand_collapse = bool_property(el, UIA_IsExpandCollapsePatternAvailablePropertyId);
     e.has_scroll = bool_property(el, UIA_IsScrollPatternAvailablePropertyId);
+    e.has_toggle = bool_property(el, UIA_IsTogglePatternAvailablePropertyId);
+    if (e.has_toggle) {
+        ComPtr<IUIAutomationTogglePattern> toggle;
+        if (SUCCEEDED(el->GetCurrentPatternAs(UIA_TogglePatternId,
+                                              __uuidof(IUIAutomationTogglePattern),
+                                              reinterpret_cast<void**>(toggle.addr()))) && toggle) {
+            ToggleState state = ToggleState_Off;
+            if (SUCCEEDED(toggle->get_CurrentToggleState(&state)))
+                e.toggle_state = toggle_state_name(state);
+        }
+    }
+    BOOL is_password = FALSE;
+    const HRESULT password_hr = el->get_CurrentIsPassword(&is_password);
+    // Fail closed: a missing password flag must not unlock Value/Text reads.
+    e.password = FAILED(password_hr) || is_password != FALSE;
     RECT r{};
     if (SUCCEEDED(el->get_CurrentBoundingRectangle(&r)))
         e.rect = rect_from(r);
-    if (e.has_value || e.has_text || ct == UIA_EditControlTypeId || ct == UIA_DocumentControlTypeId || ct == UIA_TextControlTypeId)
+    // Keep the element so callers can see that a password box is present, but
+    // never copy its Value/Text into dumps, Markdown, or LLM tool results.
+    if (!skip_values && !e.password &&
+        (e.has_value || e.has_text || ct == UIA_EditControlTypeId ||
+         ct == UIA_DocumentControlTypeId || ct == UIA_TextControlTypeId))
         e.value = read_value(el);
     return e;
 }
@@ -245,6 +357,17 @@ std::wstring element_key(const ElementInfo& e) {
     os << e.control_type << L'|' << e.name << L'|' << e.value << L'|'
        << e.rect.x << L',' << e.rect.y << L',' << e.rect.w << L',' << e.rect.h;
     return os.str();
+}
+
+HWND root_of(HWND hwnd) {
+    if (!hwnd) return nullptr;
+    HWND root = ::GetAncestor(hwnd, GA_ROOT);
+    return root ? root : hwnd;
+}
+
+bool point_owned_by_window(HWND window, POINT pt) {
+    HWND hit = ::WindowFromPoint(pt);
+    return hit && window && root_of(hit) == root_of(window);
 }
 
 void append_point_probe_elements(IUIAutomation* uia, WindowDump& out, const Query& query) {
@@ -288,24 +411,17 @@ void append_point_probe_elements(IUIAutomation* uia, WindowDump& out, const Quer
         for (int y = r.y + y_step / 2; y < r.y + r.h && static_cast<int>(out.elements.size()) < limit; y += y_step) {
             for (int x = r.x + x_step / 2; x < r.x + r.w && static_cast<int>(out.elements.size()) < limit; x += x_step) {
                 POINT pt{x, y};
+                if (!point_owned_by_window(out.hwnd, pt)) continue;
                 ComPtr<IUIAutomationElement> el;
                 if (FAILED(uia->ElementFromPoint(pt, el.addr())) || !el) continue;
                 ElementInfo info = read_element(el.p, out.hwnd, out.pid, out.process, out.title,
-                                                static_cast<int>(out.elements.size()));
+                                                static_cast<int>(out.elements.size()),
+                                                lower(query.view) == L"clickable");
                 if (!useful_element(info)) continue;
                 // WebView2/Chromium content is often provided by a renderer process,
                 // so UIA_ProcessIdPropertyId can differ from the native pm-image
                 // frame pid even though ElementFromPoint landed inside a child HWND
-                // owned by this window. The probe rects already come from this
-                // window's subtree, so keep renderer-owned descendants here.
-                if (info.hwnd != out.hwnd && info.pid != out.pid) {
-                    const bool inside_window =
-                        info.rect.w > 0 && info.rect.h > 0 &&
-                        info.rect.x >= out.rect.x && info.rect.y >= out.rect.y &&
-                        info.rect.x + info.rect.w <= out.rect.x + out.rect.w &&
-                        info.rect.y + info.rect.h <= out.rect.y + out.rect.h;
-                    if (!inside_window) continue;
-                }
+                // owned by this window. Root ancestry is the ownership check.
                 const std::wstring key = element_key(info);
                 if (!seen.insert(key).second) continue;
                 out.elements.push_back(std::move(info));
@@ -338,7 +454,8 @@ void append_child_hwnd_elements(IUIAutomation* uia, WindowDump& out, const Query
         if (FAILED(ctx->uia->ElementFromHandle(child, el.addr())) || !el) return TRUE;
         ElementInfo info = read_element(el.p, ctx->out->hwnd, ctx->out->pid,
                                         ctx->out->process, ctx->out->title,
-                                        static_cast<int>(ctx->out->elements.size()));
+                                        static_cast<int>(ctx->out->elements.size()),
+                                        ctx->query && lower(ctx->query->view) == L"clickable");
         if (!useful_element(info)) return TRUE;
         const std::wstring key = element_key(info);
         if (!ctx->seen->insert(key).second) return TRUE;
@@ -409,6 +526,7 @@ bool dump_one_window(IUIAutomation* uia, HWND hwnd, const Query& query, WindowDu
     out.title = title;
     RECT wr{};
     if (::GetWindowRect(hwnd, &wr)) out.rect = rect_from(wr);
+    out.frame_rect = frame_rect_of(hwnd, out.rect);
 
     ComPtr<IUIAutomationElement> root;
     logger::info("app-inspect phase=element_from_handle_start" + window_log);
@@ -416,34 +534,62 @@ bool dump_one_window(IUIAutomation* uia, HWND hwnd, const Query& query, WindowDu
         return true;
     logger::info("app-inspect phase=element_from_handle_done" + window_log);
 
-    ComPtr<IUIAutomationCondition> cond;
-    if (FAILED(uia->CreateTrueCondition(cond.addr())) || !cond)
+    ComPtr<IUIAutomationTreeWalker> walker;
+    if (FAILED(uia->get_ControlViewWalker(walker.addr())) || !walker)
         return true;
 
-    ComPtr<IUIAutomationElementArray> arr;
-    logger::info("app-inspect phase=find_all_start" + window_log);
-    if (FAILED(root->FindAll(TreeScope_Subtree, cond.p, arr.addr())) || !arr)
-        return true;
-
-    int n = 0;
-    arr->get_Length(&n);
-    logger::info("app-inspect phase=find_all_done" + window_log
-                 + " elements=" + std::to_string(n));
     const int limit = query.limit > 0 ? query.limit : 500;
-    for (int i = 0; i < n && static_cast<int>(out.elements.size()) < limit; ++i) {
-        if (i == 0 || i % 25 == 0)
-            logger::info("app-inspect phase=read_elements" + window_log
-                         + " index=" + std::to_string(i)
-                         + " kept=" + std::to_string(out.elements.size()));
+    const bool skip_values = lower(query.view) == L"clickable";
+    logger::info("app-inspect phase=find_all_start" + window_log);
+    std::vector<IUIAutomationElement*> stack;
+    root->AddRef();
+    stack.push_back(root.p);
+    int visited = 0;
+    while (!stack.empty()) {
+        IUIAutomationElement* raw = stack.back();
+        stack.pop_back();
         ComPtr<IUIAutomationElement> el;
-        if (FAILED(arr->GetElement(i, el.addr())) || !el) continue;
-        ElementInfo info = read_element(el.p, hwnd, pid, process, title, i);
+        el.p = raw;
+        if (static_cast<int>(out.elements.size()) >= limit) {
+            out.truncated = true;
+            break;
+        }
+        if (visited == 0 || visited % 25 == 0)
+            logger::info("app-inspect phase=read_elements" + window_log
+                         + " index=" + std::to_string(visited)
+                         + " kept=" + std::to_string(out.elements.size()));
+        ElementInfo info = read_element(el.p, hwnd, pid, process, title,
+                                        static_cast<int>(out.elements.size()), skip_values);
         if (useful_element(info))
             out.elements.push_back(std::move(info));
+        ++visited;
+
+        std::vector<IUIAutomationElement*> children;
+        ComPtr<IUIAutomationElement> child;
+        if (SUCCEEDED(walker->GetFirstChildElement(el.p, child.addr())) && child) {
+            while (child) {
+                child.p->AddRef();
+                children.push_back(child.p);
+                ComPtr<IUIAutomationElement> next;
+                if (FAILED(walker->GetNextSiblingElement(child.p, next.addr())) || !next)
+                    break;
+                child.reset();
+                child.p = next.p;
+                next.p = nullptr;
+            }
+        }
+        for (auto it = children.rbegin(); it != children.rend(); ++it)
+            stack.push_back(*it);
     }
+    for (IUIAutomationElement* leftover : stack)
+        leftover->Release();
+    logger::info("app-inspect phase=find_all_done" + window_log
+                 + " elements=" + std::to_string(visited));
     append_child_hwnd_elements(uia, out, query);
     if (query.probe_cells)
         append_point_probe_elements(uia, out, query);
+    if (static_cast<int>(out.elements.size()) >= limit)
+        out.truncated = true;
     logger::info("app-inspect phase=window_done" + window_log
                  + " kept=" + std::to_string(out.elements.size()));
     return true;
@@ -493,12 +639,15 @@ std::string compact_text(const std::wstring& value, size_t max_chars) {
         if (c == L'\n')      { out.push_back(L'\\'); out.push_back(L'n'); }
         else if (c == L'\r') { out.push_back(L'\\'); out.push_back(L'r'); }
         else if (c == L'\t') { out.push_back(L'\\'); out.push_back(L't'); }
-        else if (c >= 32 && c < 127) out.push_back(c);
-        else if (c >= 127) out.push_back(L'?');
+        else if (c >= 32) out.push_back(c);
     }
     out = trim_copy(out);
-    if (out.size() > max_chars)
-        out = out.substr(0, max_chars) + L"...";
+    if (out.size() > max_chars) {
+        out.resize(max_chars);
+        if (!out.empty() && out.back() >= 0xD800 && out.back() <= 0xDBFF)
+            out.pop_back();
+        out += L"...";
+    }
     return media::process::narrow_utf8(out);
 }
 
@@ -541,6 +690,32 @@ bool wants_all_controls(const std::vector<std::wstring>& controls) {
     return std::find(controls.begin(), controls.end(), L"all") != controls.end();
 }
 
+std::wstring compact_control_type(std::wstring ct) {
+    ct = lower(std::move(ct));
+    ct.erase(std::remove_if(ct.begin(), ct.end(), [](wchar_t c) {
+        return c == L'-' || c == L'_' || c == L' ';
+    }), ct.end());
+    return ct;
+}
+
+bool clickable_role(const ElementInfo& e) {
+    const std::wstring ct = compact_control_type(e.control_type);
+    return ct == L"button" || ct == L"splitbutton" || ct == L"hyperlink" ||
+           ct == L"tabitem" || ct == L"radiobutton" || ct == L"checkbox" ||
+           ct == L"menuitem" || ct == L"switch";
+}
+
+void apply_clickable_view(WindowDump& dump) {
+    std::vector<ElementInfo> kept;
+    kept.reserve(dump.elements.size());
+    for (auto& e : dump.elements) {
+        if (!is_clickable_element(e)) continue;
+        e.value.clear();
+        kept.push_back(std::move(e));
+    }
+    dump.elements = std::move(kept);
+}
+
 bool markdown_should_skip_empty_cell(const ElementInfo& e, const std::vector<std::wstring>& controls) {
     if (wants_all_controls(controls)) return false;
     return e.control_type == L"DataItem" && trim_copy(e.value).empty();
@@ -556,6 +731,7 @@ std::string pattern_flags(const ElementInfo& e) {
     if (e.has_scroll) flags += " scroll";
     if (e.keyboard_focusable) flags += " kbd";
     if (e.focused) flags += " focus";
+    if (e.password) flags += " password";
     return flags;
 }
 
@@ -616,7 +792,8 @@ bool write_hbitmap_jpeg(HBITMAP bmp, const std::wstring& out_path, int quality, 
 
 } // namespace
 
-bool dump_windows(const Query& query, std::vector<WindowDump>& out, std::string& err) {
+bool dump_windows_impl(const Query& query, std::vector<WindowDump>& out, std::string& err) {
+    ThreadDpiPerMonitorScope dpi;
     ComInit co;
     if (!co.ok()) { err = hresult_error("CoInitializeEx", co.hr); return false; }
     ComPtr<IUIAutomation> uia;
@@ -629,11 +806,35 @@ bool dump_windows(const Query& query, std::vector<WindowDump>& out, std::string&
                  + std::to_string(candidates.size()));
     for (HWND hwnd : candidates) {
         WindowDump wd;
-        if (dump_one_window(uia.p, hwnd, query, wd) && wd.hwnd)
+        if (dump_one_window(uia.p, hwnd, query, wd) && wd.hwnd) {
+            if (lower(query.view) == L"clickable")
+                apply_clickable_view(wd);
             out.push_back(std::move(wd));
+        }
     }
     logger::info("app-inspect phase=dump_done windows=" + std::to_string(out.size()));
     return true;
+}
+
+bool dump_windows(const Query& query, std::vector<WindowDump>& out, std::string& err) {
+    if (g_on_uia_worker)
+        return dump_windows_impl(query, out, err);
+
+    bool ok = false;
+    std::string worker_err;
+    std::vector<WindowDump> worker_out;
+    std::thread worker([&] {
+        g_on_uia_worker = true;
+        const HRESULT hr = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        ok = dump_windows_impl(query, worker_out, worker_err);
+        if (SUCCEEDED(hr))
+            ::CoUninitialize();
+        g_on_uia_worker = false;
+    });
+    worker.join();
+    out = std::move(worker_out);
+    err = std::move(worker_err);
+    return ok;
 }
 
 bool find_element_rect(const Query& query, int element_index, Rect& out, std::string& err) {
@@ -669,8 +870,9 @@ std::string dump_windows_markdown(const std::vector<WindowDump>& windows, const 
         os << " process=" << compact_text(w.process, 64)
            << " pid=" << w.pid
            << " hwnd=0x" << std::hex << reinterpret_cast<std::uintptr_t>(w.hwnd) << std::dec
-           << " rect=" << w.rect.x << "," << w.rect.y << "," << w.rect.w << "x" << w.rect.h
-           << "\n";
+           << " rect=" << w.rect.x << "," << w.rect.y << "," << w.rect.w << "x" << w.rect.h;
+        if (w.truncated) os << " truncated=true";
+        os << "\n";
 
         int shown = 0;
         for (const auto& e : w.elements) {
@@ -701,6 +903,7 @@ std::string dump_windows_markdown(const std::vector<WindowDump>& windows, const 
 }
 
 bool save_window_jpeg(HWND hwnd, Rect& out_rect, const std::wstring& out_path, int quality, std::string& err) {
+    ThreadDpiPerMonitorScope dpi;
     if (!hwnd || !::IsWindow(hwnd)) {
         err = "invalid window handle";
         return false;
@@ -743,6 +946,7 @@ bool save_window_jpeg(HWND hwnd, Rect& out_rect, const std::wstring& out_path, i
 }
 
 bool save_screen_rect_jpeg(const Rect& rect, const std::wstring& out_path, int quality, std::string& err) {
+    ThreadDpiPerMonitorScope dpi;
     if (rect.w <= 0 || rect.h <= 0) {
         err = "screenshot rect must have positive width and height";
         return false;
@@ -993,6 +1197,7 @@ bool find_element_by_aid(const Query&       query,
                     for (int x = r.x + x_step / 2; x < r.x + r.w; x += x_step) {
                         POINT pt{x, y};
                         ++probe_point_count;
+                        if (!point_owned_by_window(hwnd, pt)) continue;
                         ComPtr<IUIAutomationElement> point_el;
                         if (FAILED(uia->ElementFromPoint(pt, point_el.addr())) || !point_el) continue;
                         Bstr aid;
@@ -1080,16 +1285,35 @@ bool set_element_checked(const Query&        query,
                                        reinterpret_cast<void**>(tp.addr()))) || !tp)
     { err = "element '" + media::process::narrow_utf8(automation_id) + "' does not support Toggle pattern"; return false; }
 
-    // Toggle until the desired state is reached (max 2 iterations to avoid infinite loop).
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        ToggleState ts = ToggleState_Off;
-        tp->get_CurrentToggleState(&ts);
-        const bool is_checked = (ts == ToggleState_On);
-        if (is_checked == desired_checked) return true;
-        tp->Toggle();
+    auto read_state = [&](ToggleState& ts) -> bool {
+        ts = ToggleState_Indeterminate;
+        const HRESULT hr = tp->get_CurrentToggleState(&ts);
+        if (FAILED(hr)) {
+            err = "ITogglePattern::get_CurrentToggleState failed (HRESULT=" + std::to_string(hr) + ")";
+            return false;
+        }
+        return true;
+    };
+
+    // Toggle until the desired on/off state is reached. Indeterminate is not off.
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        ToggleState ts = ToggleState_Indeterminate;
+        if (!read_state(ts)) return false;
+        if (desired_checked && ts == ToggleState_On) return true;
+        if (!desired_checked && ts == ToggleState_Off) return true;
+        const HRESULT toggle_hr = tp->Toggle();
+        if (FAILED(toggle_hr)) {
+            err = "ITogglePattern::Toggle failed (HRESULT=" + std::to_string(toggle_hr) + ")";
+            return false;
+        }
         ::Sleep(60);
     }
-    return true; // best effort
+    ToggleState final_state = ToggleState_Indeterminate;
+    if (!read_state(final_state)) return false;
+    if (desired_checked && final_state == ToggleState_On) return true;
+    if (!desired_checked && final_state == ToggleState_Off) return true;
+    err = std::string("toggle ended in ") + media::process::narrow_utf8(toggle_state_name(final_state));
+    return false;
 }
 
 bool select_list_item(const Query&        query,
@@ -1232,6 +1456,7 @@ bool dump_element_subtree(const Query& query,
     wd.title = title_buf;
     RECT wr{};
     if (::GetWindowRect(hwnd, &wr)) wd.rect = rect_from(wr);
+    wd.frame_rect = frame_rect_of(hwnd, wd.rect);
 
     // Walk the subtree of the matched element.
     ComPtr<IUIAutomationCondition> cond;
@@ -1247,12 +1472,182 @@ bool dump_element_subtree(const Query& query,
     for (int i = 0; i < n; ++i) {
         ComPtr<IUIAutomationElement> el;
         if (FAILED(arr->GetElement(i, el.addr())) || !el) continue;
-        ElementInfo info = read_element(el.p, hwnd, wd.pid, wd.process, wd.title, i);
+        ElementInfo info = read_element(el.p, hwnd, wd.pid, wd.process, wd.title,
+                                        static_cast<int>(wd.elements.size()),
+                                        lower(query.view) == L"clickable");
         if (useful_element(info))
             wd.elements.push_back(std::move(info));
     }
     out.push_back(std::move(wd));
     return true;
+}
+
+bool is_clickable_view(const Query& query) {
+    return lower(query.view) == L"clickable";
+}
+
+bool is_clickable_element(const ElementInfo& element) {
+    if (!element.enabled || element.offscreen || element.password) return false;
+    if (trim_copy(element.name).empty()) return false;
+    return clickable_role(element);
+}
+
+bool invoke_element(const Query& query,
+                    const std::wstring& element_name,
+                    const std::wstring& element_control_type,
+                    const std::wstring& element_automation_id,
+                    std::string& err)
+{
+    ComInit ci;
+    if (!ci.ok()) { err = "CoInitialize failed"; return false; }
+
+    ComPtr<IUIAutomation> uia;
+    if (FAILED(::CoCreateInstance(__uuidof(CUIAutomation), nullptr,
+                                  CLSCTX_INPROC_SERVER, __uuidof(IUIAutomation),
+                                  reinterpret_cast<void**>(uia.addr()))) || !uia)
+    { err = "CoCreateInstance IUIAutomation failed"; return false; }
+
+    const std::vector<HWND> hwnds = candidate_windows(query);
+    ComPtr<IUIAutomationElement> match;
+    int match_count = 0;
+    for (HWND hwnd : hwnds) {
+        DWORD pid = 0;
+        std::wstring title, process;
+        if (!matches_query(hwnd, query, pid, title, process)) continue;
+
+        ComPtr<IUIAutomationElement> root;
+        if (FAILED(uia->ElementFromHandle(hwnd, root.addr())) || !root) continue;
+
+        ComPtr<IUIAutomationCondition> cond;
+        if (FAILED(uia->CreateTrueCondition(cond.addr())) || !cond) continue;
+
+        ComPtr<IUIAutomationElementArray> arr;
+        if (FAILED(root->FindAll(TreeScope_Subtree, cond.p, arr.addr())) || !arr) continue;
+
+        int n = 0;
+        arr->get_Length(&n);
+        for (int i = 0; i < n; ++i) {
+            ComPtr<IUIAutomationElement> el;
+            if (FAILED(arr->GetElement(i, el.addr())) || !el) continue;
+            if (!bool_property(el.p, UIA_IsInvokePatternAvailablePropertyId)) continue;
+
+            Bstr ename;
+            el->get_CurrentName(ename.addr());
+            if (!element_name.empty() && lower(ename.str()) != lower(element_name))
+                continue;
+
+            if (!element_control_type.empty()) {
+                CONTROLTYPEID ct = 0;
+                el->get_CurrentControlType(&ct);
+                if (compact_control_type(control_type_name(ct)) != compact_control_type(element_control_type))
+                    continue;
+            }
+
+            if (!element_automation_id.empty()) {
+                Bstr aid;
+                el->get_CurrentAutomationId(aid.addr());
+                if (lower(aid.str()) != lower(element_automation_id))
+                    continue;
+            }
+            ++match_count;
+            if (match_count > 1) {
+                err = "invoke selector matched more than one element";
+                return false;
+            }
+            match.reset();
+            match.p = el.p;
+            el.p = nullptr;
+        }
+    }
+    if (match_count != 1 || !match) {
+        err = "no invoke-capable element matching the selector";
+        return false;
+    }
+    ComPtr<IUIAutomationInvokePattern> inv;
+    if (FAILED(match->GetCurrentPatternAs(UIA_InvokePatternId,
+                                          __uuidof(IUIAutomationInvokePattern),
+                                          reinterpret_cast<void**>(inv.addr()))) || !inv)
+    {
+        err = "element does not support Invoke pattern";
+        return false;
+    }
+    const HRESULT hr = inv->Invoke();
+    if (FAILED(hr)) {
+        err = "Invoke failed";
+        return false;
+    }
+    return true;
+}
+
+HWND root_hwnd(HWND hwnd) {
+    return root_of(hwnd);
+}
+
+bool same_root_window(HWND a, HWND b) {
+    return a && b && root_hwnd(a) == root_hwnd(b);
+}
+
+bool point_hits_element(const ElementInfo& element, int x, int y, std::string& err) {
+    ComInit ci;
+    if (!ci.ok()) { err = "CoInitialize failed"; return false; }
+
+    POINT pt{x, y};
+    HWND hit_hwnd = ::WindowFromPoint(pt);
+    if (!hit_hwnd) {
+        err = "no window at click point";
+        return false;
+    }
+    HWND element_hwnd = element.hwnd;
+    if (element.native_hwnd)
+        element_hwnd = reinterpret_cast<HWND>(static_cast<std::intptr_t>(element.native_hwnd));
+    if (element.hwnd && !same_root_window(hit_hwnd, element.hwnd) &&
+        !(element_hwnd && same_root_window(hit_hwnd, element_hwnd))) {
+        err = "click point is covered by another window";
+        return false;
+    }
+
+    ComPtr<IUIAutomation> uia;
+    if (FAILED(::CoCreateInstance(__uuidof(CUIAutomation), nullptr,
+                                  CLSCTX_INPROC_SERVER, __uuidof(IUIAutomation),
+                                  reinterpret_cast<void**>(uia.addr()))) || !uia)
+    { err = "CoCreateInstance IUIAutomation failed"; return false; }
+
+    ComPtr<IUIAutomationElement> hit;
+    if (FAILED(uia->ElementFromPoint(pt, hit.addr())) || !hit) {
+        err = "no UIA element at click point";
+        return false;
+    }
+
+    ComPtr<IUIAutomationTreeWalker> walker;
+    uia->get_RawViewWalker(walker.addr());
+
+    ComPtr<IUIAutomationElement> cur;
+    cur.p = hit.p;
+    hit.p = nullptr;
+    for (int depth = 0; cur && depth < 12; ++depth) {
+        ElementInfo info = read_element(cur.p, element.hwnd, element.pid, element.process,
+                                        element.window_title, 0);
+        const bool same_window = !element.hwnd || same_root_window(hit_hwnd, element.hwnd) ||
+                                 (info.hwnd && same_root_window(info.hwnd, element.hwnd));
+        const bool same_runtime = !element.runtime_id.empty() && info.runtime_id == element.runtime_id;
+        const bool same_id = !element.automation_id.empty() &&
+                             lower(info.automation_id) == lower(element.automation_id) &&
+                             compact_control_type(info.control_type) == compact_control_type(element.control_type);
+        const bool same_name = !element.name.empty() &&
+                               lower(info.name) == lower(element.name) &&
+                               compact_control_type(info.control_type) == compact_control_type(element.control_type);
+        const bool same_rect = info.rect.x == element.rect.x && info.rect.y == element.rect.y &&
+                               info.rect.w == element.rect.w && info.rect.h == element.rect.h;
+        if (same_window && (same_runtime || same_id || (same_name && same_rect)))
+            return true;
+        if (!walker) break;
+        IUIAutomationElement* parent = nullptr;
+        if (FAILED(walker->GetParentElement(cur.p, &parent)) || !parent) break;
+        cur.reset();
+        cur.p = parent;
+    }
+    err = "click point is covered or no longer lands on the target";
+    return false;
 }
 
 } // namespace app_inspect

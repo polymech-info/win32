@@ -19,6 +19,8 @@ struct RunOptions {
     ///   2.0 = double speed (delays ÷ 2, scheduled onsets ÷ 2)
     ///   0.0 = instant (no sleeps, scheduling skipped)
     double speed = 1.0;
+    bool hud = false;
+    std::string hud_label;
 };
 
 bool run_json_batch(const nlohmann::json& doc,

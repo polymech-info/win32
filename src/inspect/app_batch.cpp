@@ -4,6 +4,7 @@
 
 #include "app_inspect.hpp"
 #include "app_use.hpp"
+#include "app_hud.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #  define WIN32_LEAN_AND_MEAN
@@ -14,6 +15,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cwctype>
 #include <filesystem>
 #include <thread>
@@ -34,6 +36,13 @@ std::string w2u(const std::wstring& ws) {
 
 int jint(const nlohmann::json& j, const char* key, int fallback = 0) {
     return j.contains(key) && j[key].is_number_integer() ? j[key].get<int>() : fallback;
+}
+
+std::uintptr_t jhwnd(const nlohmann::json& j, const char* key = "hwnd") {
+    if (!j.contains(key) || !j[key].is_number()) return 0;
+    if (j[key].is_number_unsigned()) return static_cast<std::uintptr_t>(j[key].get<std::uint64_t>());
+    if (j[key].is_number_integer()) return static_cast<std::uintptr_t>(j[key].get<std::int64_t>());
+    return static_cast<std::uintptr_t>(j[key].get<double>());
 }
 
 bool jbool(const nlohmann::json& j, const char* key, bool fallback = false) {
@@ -62,6 +71,7 @@ void scaled_sleep_ms(int ms, double speed) {
 
 struct BatchState {
     HWND current_hwnd = nullptr;
+    DWORD current_pid = 0;
 };
 
 bool window_rect(HWND hwnd, RECT& out) {
@@ -260,11 +270,12 @@ app_inspect::Query query_from_json(const nlohmann::json& j, const BatchState* st
     app_inspect::Query q;
     q.foreground = jbool(j, "foreground");
     q.pid = static_cast<DWORD>(jint(j, "pid"));
-    q.hwnd = jint(j, "hwnd") ? reinterpret_cast<HWND>(static_cast<std::uintptr_t>(jint(j, "hwnd"))) : nullptr;
+    q.hwnd = jhwnd(j) ? reinterpret_cast<HWND>(jhwnd(j)) : nullptr;
     q.process_contains = u2w(jstr(j, "process"));
     q.title_contains = u2w(jstr(j, "title"));
     q.limit = jint(j, "limit", 500);
     q.probe_cells = jbool(j, "probe", jbool(j, "probeCells", jbool(j, "probe_cells")));
+    q.view = u2w(jstr(j, "view"));
     if (!q.foreground && !q.pid && !q.hwnd && q.process_contains.empty() && q.title_contains.empty() && state && state->current_hwnd)
         q.hwnd = state->current_hwnd;
     return q;
@@ -294,17 +305,36 @@ bool element_matches(const app_inspect::ElementInfo& e, const nlohmann::json& st
     sel.control_type = u2w(jstr(step, "controlType"));
     sel.automation_id = u2w(jstr(step, "automation_id", jstr(step, "automationId")));
     sel.class_name = u2w(jstr(step, "class_name", jstr(step, "className")));
+    sel.runtime_id = u2w(jstr(step, "runtimeId", jstr(step, "runtime_id")));
     sel.nth = jint(step, "nth", 0);
     sel.min_score = jint(step, "minScore", 1);
 
-    // If ref is provided, compute and compare
+    // A supplied ref is an identity check. A mismatch must not fall through
+    // to fuzzy scoring, or a bogus ref can select the first similar button.
+    if (!sel.runtime_id.empty() && e.runtime_id != sel.runtime_id) return false;
+    if (!sel.runtime_id.empty() && sel.ref.empty() && sel.name.empty() && sel.value.empty() &&
+        sel.control_type.empty() && sel.automation_id.empty() && sel.class_name.empty()) {
+        if (out_score) *out_score = 1000;
+        return true;
+    }
+
     if (!sel.ref.empty()) {
-        const std::wstring computed = app_use::compute_element_ref(
-            e.control_type, e.name, e.automation_id, sel.nth);
-        if (sel.ref == computed) {
-            if (out_score) *out_score = 1000;
-            return true;
-        }
+        const bool matched =
+            sel.ref == app_use::compute_element_ref(e.control_type, e.name, e.automation_id, 0) ||
+            sel.ref == app_use::compute_element_ref(e.control_type, e.name, e.automation_id, sel.nth);
+        if (!matched) return false;
+        if (out_score) *out_score = 1000;
+        return true;
+    }
+
+    if (!sel.class_name.empty()) {
+        const std::wstring have = e.class_name;
+        const std::wstring want = sel.class_name;
+        auto lower = [](std::wstring s) {
+            for (auto& ch : s) ch = static_cast<wchar_t>(towlower(ch));
+            return s;
+        };
+        if (lower(have).find(lower(want)) == std::wstring::npos) return false;
     }
 
     // Use scoring system for fuzzy matching
@@ -318,7 +348,8 @@ bool element_matches(const app_inspect::ElementInfo& e, const nlohmann::json& st
 bool has_element_selector(const nlohmann::json& step) {
     return step.contains("name") || step.contains("text") || step.contains("value") ||
            step.contains("controlType") || step.contains("automation_id") ||
-           step.contains("class_name") || step.contains("ref");
+           step.contains("class_name") || step.contains("ref") ||
+           step.contains("runtimeId") || step.contains("runtime_id");
 }
 
 bool wait_element(const nlohmann::json& step, const RunOptions& opts, BatchState& state, nlohmann::json& out, std::string& err) {
@@ -363,6 +394,7 @@ bool wait_element(const nlohmann::json& step, const RunOptions& opts, BatchState
             out["pid"] = w.pid;
             out["hwnd"] = reinterpret_cast<std::uintptr_t>(w.hwnd);
             state.current_hwnd = w.hwnd;
+            state.current_pid = w.pid;
 
             // Compute stable ref for this element
             const std::wstring ref = app_use::compute_element_ref(
@@ -376,8 +408,11 @@ bool wait_element(const nlohmann::json& step, const RunOptions& opts, BatchState
                 {"automationId", w2u(e.automation_id)},
                 {"className", w2u(e.class_name)},
                 {"controlType", w2u(e.control_type)},
+                {"runtimeId", w2u(e.runtime_id)},
+                {"toggleState", w2u(e.toggle_state)},
                 {"focused", e.focused},
                 {"keyboardFocusable", e.keyboard_focusable},
+                {"password", e.password},
                 {"patterns", {
                     {"invoke", e.has_invoke},
                     {"value", e.has_value},
@@ -401,18 +436,157 @@ bool wait_element(const nlohmann::json& step, const RunOptions& opts, BatchState
     return false;
 }
 
+bool selector_is_unique_enough(const nlohmann::json& step) {
+    return step.contains("nth") && step["nth"].is_number_integer();
+}
+
+bool reread_element(const nlohmann::json& step, BatchState& state, app_inspect::ElementInfo& live,
+                    bool& truncated, int& match_count, std::string& err) {
+    std::vector<app_inspect::WindowDump> windows;
+    if (!app_inspect::dump_windows(query_from_json(step, &state), windows, err))
+        return false;
+    truncated = false;
+    struct Match {
+        const app_inspect::WindowDump* w = nullptr;
+        const app_inspect::ElementInfo* e = nullptr;
+        int score = 0;
+    };
+    std::vector<Match> matches;
+    for (const auto& w : windows) {
+        truncated = truncated || w.truncated;
+        for (const auto& e : w.elements) {
+            int score = 0;
+            if (!element_matches(e, step, &score)) continue;
+            matches.push_back({&w, &e, score});
+        }
+    }
+    std::sort(matches.begin(), matches.end(), [](const auto& a, const auto& b) {
+        return a.score > b.score;
+    });
+    match_count = static_cast<int>(matches.size());
+    const int nth = jint(step, "nth", 0);
+    if (nth < 0 || nth >= match_count) {
+        err = "target element disappeared before click";
+        return false;
+    }
+    live = *matches[static_cast<size_t>(nth)].e;
+    state.current_hwnd = matches[static_cast<size_t>(nth)].w->hwnd;
+    DWORD hwnd_pid = 0;
+    if (state.current_hwnd)
+        ::GetWindowThreadProcessId(state.current_hwnd, &hwnd_pid);
+    state.current_pid = hwnd_pid;
+    return true;
+}
+
 bool click_element(const nlohmann::json& step, const RunOptions& opts, BatchState& state, nlohmann::json& out, std::string& err) {
     nlohmann::json found;
     if (!wait_element(step, opts, state, found, err))
         return false;
     out = found;
-    const auto& center = found["element"]["center"];
-    const int x = center.value("x", 0);
-    const int y = center.value("y", 0);
-    if (!app_use::click_point(x, y, u2w(jstr(step, "button", "left")),
-                              jint(step, "count", 1), jbool(step, "virtual"), err))
+    const int total = found.value("totalMatches", 1);
+    if (total > 1 && !selector_is_unique_enough(step)) {
+        err = "selector matched " + std::to_string(total) +
+              " elements; pass nth to choose one";
         return false;
+    }
+
+    app_inspect::ElementInfo live;
+    bool truncated = false;
+    int live_matches = 0;
+    if (!reread_element(step, state, live, truncated, live_matches, err))
+        return false;
+    if (live_matches > 1 && !selector_is_unique_enough(step)) {
+        err = "live selector matched " + std::to_string(live_matches) +
+              " elements; pass nth to choose one";
+        return false;
+    }
+    if (app_inspect::is_clickable_view(query_from_json(step, &state)) && truncated) {
+        err = "clickable dump is truncated; a named click cannot prove the match is unique";
+        return false;
+    }
+
+    const auto& old_rect = found["element"]["rect"];
+    if (live.rect.x != old_rect.value("x", live.rect.x) ||
+        live.rect.y != old_rect.value("y", live.rect.y) ||
+        live.rect.w != old_rect.value("w", live.rect.w) ||
+        live.rect.h != old_rect.value("h", live.rect.h)) {
+        err = "target moved before click";
+        return false;
+    }
+    if (w2u(live.name) != found["element"].value("name", w2u(live.name)) ||
+        w2u(live.control_type) != found["element"].value("controlType", w2u(live.control_type)) ||
+        w2u(live.automation_id) != found["element"].value("automationId", w2u(live.automation_id))) {
+        err = "target identity changed before click";
+        return false;
+    }
+    const std::string before_runtime = found["element"].value("runtimeId", "");
+    if (!before_runtime.empty() && !live.runtime_id.empty() && w2u(live.runtime_id) != before_runtime) {
+        err = "target runtime id changed before click";
+        return false;
+    }
+
+    const int x = live.rect.x + live.rect.w / 2;
+    const int y = live.rect.y + live.rect.h / 2;
+    if (!app_inspect::point_hits_element(live, x, y, err))
+        return false;
+    RECT target{live.rect.x, live.rect.y, live.rect.x + live.rect.w, live.rect.y + live.rect.h};
+    app_hud::set_target(target);
+    app_hud::set_status(w2u(live.name));
+    if (state.current_hwnd && !app_use::activate_window(state.current_hwnd, err))
+        return false;
+    if (!app_inspect::point_hits_element(live, x, y, err))
+        return false;
+
+    const std::string before_value = w2u(live.value);
+    const bool before_focused = live.focused;
+    const std::wstring before_toggle = live.toggle_state;
+    const std::wstring before_runtime_id = live.runtime_id;
+    const std::wstring button = u2w(jstr(step, "button", "left"));
+    const int count = jint(step, "count", 1);
+    const bool virtual_click = jbool(step, "virtual");
+    bool invoked = false;
+    const bool try_invoke = !virtual_click && count == 1 && live.has_invoke &&
+                            (button.empty() || button == L"left");
+    if (try_invoke) {
+        app_inspect::Query invoke_query = query_from_json(step, &state);
+        if (live.hwnd) invoke_query.hwnd = live.hwnd;
+        invoked = app_inspect::invoke_element(
+            invoke_query, live.name, live.control_type, live.automation_id, err);
+        if (!invoked)
+            return false;
+    } else if (!app_use::click_point(x, y, button, count, virtual_click, err)) {
+        return false;
+    }
+
+    nlohmann::json changed = nullptr;
+    app_inspect::ElementInfo after;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        if (attempt) sleep_ms(40);
+        bool after_truncated = false;
+        std::string after_err;
+        int after_matches = 0;
+        if (!reread_element(step, state, after, after_truncated, after_matches, after_err))
+            continue;
+        const bool same_runtime = before_runtime_id.empty() || after.runtime_id.empty() ||
+                                  after.runtime_id == before_runtime_id;
+        const bool same_identity = after.name == live.name && after.control_type == live.control_type &&
+                                   after.automation_id == live.automation_id;
+        if (!same_runtime || !same_identity)
+            continue;
+        changed = w2u(after.value) != before_value || after.focused != before_focused ||
+                  after.toggle_state != before_toggle;
+        out["element"]["value"] = w2u(after.value);
+        out["element"]["focused"] = after.focused;
+        out["element"]["toggleState"] = w2u(after.toggle_state);
+        out["element"]["runtimeId"] = w2u(after.runtime_id);
+        out["element"]["rect"] = {{"x", after.rect.x}, {"y", after.rect.y}, {"w", after.rect.w}, {"h", after.rect.h}};
+        if (changed == true) break;
+    }
     out["clicked"] = {{"x", x}, {"y", y}};
+    out["invoked"] = invoked;
+    out["changed"] = std::move(changed);
+    if (out["changed"].is_null())
+        out["changedUnknown"] = true;
     return true;
 }
 
@@ -435,22 +609,63 @@ bool run_step(const nlohmann::json& step, const RunOptions& opts, BatchState& st
         if (!app_use::open_app(lo, lr, err)) return false;
         out["pid"] = lr.pid;
         out["hwnd"] = reinterpret_cast<std::uintptr_t>(lr.hwnd);
+        state.current_pid = lr.pid;
         if (lr.hwnd) {
             state.current_hwnd = lr.hwnd;
+            DWORD hwnd_pid = 0;
+            ::GetWindowThreadProcessId(lr.hwnd, &hwnd_pid);
+            if (hwnd_pid) state.current_pid = hwnd_pid;
             out["window"] = current_window_json(lr.hwnd);
         }
     } else if (action == "activate") {
         HWND hwnd = nullptr;
-        const bool process_only = state.current_hwnd && step.contains("process") &&
+        const std::wstring process = u2w(jstr(step, "process"));
+        const bool process_only = state.current_hwnd && !process.empty() &&
                                   !step.contains("pid") && !step.contains("hwnd") &&
                                   !step.contains("title") && !jbool(step, "foreground");
-        if (process_only) {
+        bool reuse_current = false;
+        if (process_only && ::IsWindow(state.current_hwnd)) {
+            DWORD pid = 0;
+            ::GetWindowThreadProcessId(state.current_hwnd, &pid);
+            app_use::FindWindowOptions check;
+            check.hwnd = state.current_hwnd;
+            app_use::FindWindowResult current;
+            std::string check_err;
+            if (app_use::find_window_ex(check, current, check_err)) {
+                std::wstring want = process;
+                std::wstring have = current.process;
+                for (auto& ch : want) ch = static_cast<wchar_t>(towlower(ch));
+                for (auto& ch : have) ch = static_cast<wchar_t>(towlower(ch));
+                reuse_current = have.find(want) != std::wstring::npos;
+            }
+        }
+        if (reuse_current) {
             hwnd = state.current_hwnd;
-        } else if (!app_use::find_window(static_cast<DWORD>(jint(step, "pid")),
-                                         jint(step, "hwnd") ? reinterpret_cast<HWND>(static_cast<std::uintptr_t>(jint(step, "hwnd"))) : nullptr,
-                                         u2w(jstr(step, "title")), hwnd, err)) return false;
+        } else {
+            app_use::FindWindowOptions fwo;
+            fwo.pid = static_cast<DWORD>(jint(step, "pid"));
+            fwo.hwnd = jhwnd(step) ? reinterpret_cast<HWND>(jhwnd(step)) : nullptr;
+            fwo.title_contains = u2w(jstr(step, "title"));
+            fwo.process_name = process;
+            fwo.foreground = jbool(step, "foreground");
+            if (!fwo.hwnd && !fwo.pid && fwo.title_contains.empty() && fwo.process_name.empty() &&
+                !fwo.foreground) {
+                if (!state.current_hwnd) {
+                    err = "activate needs hwnd, pid, title, process, or a current target window";
+                    return false;
+                }
+                hwnd = state.current_hwnd;
+            } else {
+                app_use::FindWindowResult fwr;
+                if (!app_use::find_window_ex(fwo, fwr, err)) return false;
+                hwnd = fwr.hwnd;
+            }
+        }
         if (!app_use::activate_window(hwnd, err)) return false;
         state.current_hwnd = hwnd;
+        DWORD hwnd_pid = 0;
+        ::GetWindowThreadProcessId(hwnd, &hwnd_pid);
+        state.current_pid = hwnd_pid;
         out["hwnd"] = reinterpret_cast<std::uintptr_t>(hwnd);
         out["window"] = current_window_json(hwnd);
     } else if (action == "mouse-move") {
@@ -640,6 +855,7 @@ bool run_step(const nlohmann::json& step, const RunOptions& opts, BatchState& st
             }
             capture_hwnd = windows.front().hwnd;
             state.current_hwnd = capture_hwnd;
+            state.current_pid = windows.front().pid;
         }
         if (step.contains("element") && step["element"].is_number_integer()) {
             if (!app_inspect::find_element_rect(q, step["element"].get<int>(), r, err))
@@ -763,8 +979,7 @@ bool run_step(const nlohmann::json& step, const RunOptions& opts, BatchState& st
         {
             app_use::FindWindowOptions fwo;
             fwo.pid           = static_cast<DWORD>(jint(step, "pid"));
-            fwo.hwnd          = jint(step, "hwnd") ? reinterpret_cast<HWND>(
-                                    static_cast<uintptr_t>(jint(step, "hwnd"))) : nullptr;
+            fwo.hwnd          = jhwnd(step) ? reinterpret_cast<HWND>(jhwnd(step)) : nullptr;
             fwo.title_contains    = u2w(jstr(step, "title"));
             fwo.process_name      = u2w(jstr(step, "process"));
             fwo.foreground        = jbool(step, "foreground");
@@ -779,6 +994,7 @@ bool run_step(const nlohmann::json& step, const RunOptions& opts, BatchState& st
             if (!fwr.hwnd) { err = "find-app: no matching window"; return false; }
 
             state.current_hwnd = fwr.hwnd;
+            state.current_pid = fwr.pid;
             out["hwnd"]    = reinterpret_cast<uintptr_t>(fwr.hwnd);
             out["pid"]     = fwr.pid;
             out["title"]   = w2u(fwr.title);
@@ -820,6 +1036,8 @@ bool run_step(const nlohmann::json& step, const RunOptions& opts, BatchState& st
                 {"title",   w2u(w.title)},
                 {"process", w2u(w.process)},
                 {"rect",    {{"x", w.rect.x}, {"y", w.rect.y}, {"w", w.rect.w}, {"h", w.rect.h}}},
+                {"frameRect", {{"x", w.frame_rect.x}, {"y", w.frame_rect.y}, {"w", w.frame_rect.w}, {"h", w.frame_rect.h}}},
+                {"truncated", w.truncated},
                 {"elements", nlohmann::json::array()},
             };
             for (const auto& e : w.elements) {
@@ -830,10 +1048,13 @@ bool run_step(const nlohmann::json& step, const RunOptions& opts, BatchState& st
                     {"controlType", w2u(e.control_type)},
                     {"automationId",w2u(e.automation_id)},
                     {"className",   w2u(e.class_name)},
+                    {"runtimeId",   w2u(e.runtime_id)},
+                    {"toggleState", w2u(e.toggle_state)},
                     {"rect",        {{"x", e.rect.x}, {"y", e.rect.y}, {"w", e.rect.w}, {"h", e.rect.h}}},
                     {"center",      {{"x", e.rect.x + e.rect.w / 2}, {"y", e.rect.y + e.rect.h / 2}}},
                     {"enabled",     e.enabled},
                     {"focused",     e.focused},
+                    {"password",    e.password},
                     {"patterns",    {
                         {"invoke",         e.has_invoke},
                         {"value",          e.has_value},
@@ -846,6 +1067,29 @@ bool run_step(const nlohmann::json& step, const RunOptions& opts, BatchState& st
         }
         out["windows"]       = std::move(wins);
         out["element_count"] = [&]{ int c = 0; for (const auto& w : windows) c += static_cast<int>(w.elements.size()); return c; }();
+    } else if (action == "close" || action == "close-app") {
+        app_use::CloseAppOptions close;
+        close.hwnd = jhwnd(step) ? reinterpret_cast<HWND>(jhwnd(step)) : state.current_hwnd;
+        close.pid = static_cast<DWORD>(jint(step, "pid"));
+        if (!close.pid) close.pid = state.current_pid;
+        close.title_contains = u2w(jstr(step, "title"));
+        close.process_contains = u2w(jstr(step, "process"));
+        close.force = jbool(step, "force");
+        close.wait_ms = jint(step, "waitMs", jint(step, "wait_ms", 2000));
+        if (!close.hwnd && !close.pid && close.title_contains.empty() && close.process_contains.empty()) {
+            err = "close needs hwnd, pid, title, process, or a current target window";
+            return false;
+        }
+        app_use::CloseAppResult closed;
+        if (!app_use::close_app(close, closed, err)) return false;
+        if (close.hwnd) out["hwnd"] = reinterpret_cast<std::uintptr_t>(close.hwnd);
+        if (close.pid) out["pid"] = close.pid;
+        out["closed"] = closed.closed;
+        out["killed"] = closed.killed;
+        if (state.current_hwnd && (!::IsWindow(state.current_hwnd) || state.current_hwnd == close.hwnd)) {
+            state.current_hwnd = nullptr;
+            state.current_pid = 0;
+        }
     } else {
         err = "unknown batch action: " + action;
         return false;
@@ -876,6 +1120,10 @@ bool run_json_batch(const nlohmann::json& doc,
             merged_opts.default_delay_ms = doc["defaultDelayMs"].get<int>();
     }
     const RunOptions& effective = merged_opts;
+    const bool want_hud = effective.hud || jbool(doc.is_object() ? doc : nlohmann::json::object(), "hud");
+    app_hud::Session hud_session(want_hud, effective.hud_label);
+    if (want_hud)
+        app_hud::set_status("batch");
 
     report = {{"ok", true}, {"steps", nlohmann::json::array()},
               {"speed", effective.speed}, {"defaultDelayMs", effective.default_delay_ms}};
@@ -884,6 +1132,9 @@ bool run_json_batch(const nlohmann::json& doc,
         HWND initial = reinterpret_cast<HWND>(opts.initial_hwnd);
         if (::IsWindow(initial)) {
             state.current_hwnd = initial;
+            DWORD hwnd_pid = 0;
+            ::GetWindowThreadProcessId(initial, &hwnd_pid);
+            state.current_pid = hwnd_pid;
             report["initial_target"] = current_window_json(initial);
         }
     }
