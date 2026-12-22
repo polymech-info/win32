@@ -275,7 +275,7 @@ dist\win-x64\tanit-cli.exe assistant app-use click --x 300 --y 240 --hud --json
 dist\win-x64\tanit-cli.exe assistant app-use batch --file .\scratch\steps.json --hud --hud-label "controlled by Tanit" --json
 ```
 
-`--hud` is opt-in. The overlay reuses the existing desktop painters: an `OverlayHud` pill (`controlled by Tanit` by default), a click-through pointer marker, and a `HighlightOverlay` border around the current selector target. `PM_APP_USE_HUD=1` enables the same overlay. LLM `app_click` / `app_batch` accept `hud: true` and optional `hud_label`. Default sessions stay silent.
+CLI `--hud` is opt-in. The overlay reuses the existing desktop painters: an `OverlayHud` pill (`controlled by Tanit` by default), a click-through pointer marker, and a `HighlightOverlay` border around the current selector target. `PM_APP_USE_HUD=1` enables the same overlay. LLM computer-use actions show the overlay by default; pass `hud: false` to hide it, and optional `hud_label` to change the pill text.
 
 ## Batch Actions
 
@@ -330,7 +330,7 @@ Important schema rules:
 - `delayMs` waits after that step. `--default-delay-ms` applies when a step has no explicit `delayMs`.
 - `wait-element` and `click-element` accept `timeoutMs` and `intervalMs`.
 - A named `click-element` requires a unique match unless the step passed a valid integer `nth`. A supplied `ref` must match; it does not fall through to fuzzy scoring. The element is re-read immediately before the click. If it moved, changed identity, or the center is covered, the step fails. Invoke is used when the control exposes it; a failed invoke does not fall back to a mouse click. The step reports `invoked` and `changed`.
-- Top-level `"hud": true` shows the controlled-by overlay for the batch.
+- LLM `app_batch` shows the controlled-by overlay by default. Top-level `"hud": false` hides it.
 - `close` / `close-app` uses the step hwnd/pid/title/process, or the current window from `open-app`. Empty close fails. Prefer this over `hotkey` `alt+f4`.
 
 Supported batch actions:
@@ -622,7 +622,7 @@ Do not drop `automationId`, `className`, `value`, cell probing, or window-relati
 - [x] Toggle checks every HRESULT, treats indeterminate as neither on nor off, and fails if the final state is not the requested one.
 - [x] Markdown dumps keep Unicode and truncate on a character boundary.
 - [x] Element indexes are unique within a window dump.
-- [x] Opt-in feedback overlay: `--hud` / `hud: true` / `PM_APP_USE_HUD=1` shows `controlled by Tanit`, a pointer marker, and a border around the current selector target. Default sessions stay silent.
+- [x] Feedback overlay: CLI `--hud` / `PM_APP_USE_HUD=1` is opt-in. LLM computer-use actions show `controlled by Tanit`, a pointer marker, and a selector target border by default; `hud: false` hides it.
 - [x] Stable identity: dumps include UIA `runtimeId` plus `processStart`. The existing `ref` (`ControlType:name_hash:automation_id_hash:nth`) stays unchanged. A supplied `runtimeId` is an exact match.
 - [x] Inspect geometry: dump/screenshot paths apply a `PER_MONITOR_AWARE_V2` thread scope. Coordinates stay physical pixels.
 - [x] Maximized windows: `frameRect` reports `DWMWA_EXTENDED_FRAME_BOUNDS`. `rect` / `xw` / `yw` stay on `GetWindowRect`.
