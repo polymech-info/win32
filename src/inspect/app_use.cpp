@@ -440,12 +440,16 @@ bool move_mouse(int x, int y, std::string& err) {
     // event at the new position.
     const ScreenInfo vs = virtual_screen();
     if (vs.width > 0 && vs.height > 0) {
-        const long long nx = (static_cast<long long>(x - vs.x) * 65535LL) / vs.width;
-        const long long ny = (static_cast<long long>(y - vs.y) * 65535LL) / vs.height;
+        const double mx = std::clamp(
+            ((static_cast<double>(x - vs.x) + 0.5) * 65536.0) / static_cast<double>(vs.width),
+            0.0, 65535.0);
+        const double my = std::clamp(
+            ((static_cast<double>(y - vs.y) + 0.5) * 65536.0) / static_cast<double>(vs.height),
+            0.0, 65535.0);
         INPUT in{};
         in.type = INPUT_MOUSE;
-        in.mi.dx = static_cast<LONG>(nx);
-        in.mi.dy = static_cast<LONG>(ny);
+        in.mi.dx = static_cast<LONG>(std::lround(mx));
+        in.mi.dy = static_cast<LONG>(std::lround(my));
         in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
         ::SendInput(1, &in, sizeof(INPUT));
     }
