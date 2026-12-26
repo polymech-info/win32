@@ -633,6 +633,30 @@ Do not drop `automationId`, `className`, `value`, cell probing, or window-relati
 
 Out of scope for this library: OpenSky’s voice bar, approval UI, numbered overlays, saved workflows, and live screen sharing. The reusable pieces from those features are uniqueness, state checks, and close-up screenshots; we already have element crops for the last one.
 
+### Observe, diffing, and delta updates (DeskDive takeaways)
+
+Notes distilled from `ref/DeskDive` (`src/frame.rs`, `src/host/observation.rs`, `src/host/local.rs`, `src/mcp.rs`, `src/models/verify/mod.rs`, `src/desktop/semantic/uia.rs`):
+
+- [x] **UIA tree delta mode on `app_inspect_dump` (`since_revision`)**: `AppSession` in `Tool_ComputerUse.cpp` now supports `since_revision`: returns `{ "status": "unchanged", "revision": N }` when nothing in the filtered view changed (without advancing `revision`), or `{ "status": "delta", "os_delta": { title_changed, geometry_changed, window_count_changed }, "added", "removed", "changed" }` keyed by `runtimeId` / `ref`. Stale or mismatched `since_revision` falls back to a full dump with `delta_fallback: "stale_revision"`.
+- [x] **Electron / Chromium lazy UIA wake-up retry**: `dump_windows_impl` in `packages/win32/src/inspect/app_inspect.cpp` detects a cold `Chrome_WidgetWin_1` dump (≤5 Win32-only elements, no `frameworkId == "Chrome"`) and retries once after 250 ms so Electron apps (Cursor, VSCode) expose their DOM on the first call.
+- [ ] **Subtree-scoped polling (`--root-name` / `root_class`)**: `app_inspect.hpp` already has `dump_element_subtree(...)`; expose it on CLI `app-inspect dump` and LLM `app_inspect_dump` so polling Electron panels (e.g. Cursor's `Chat transcript` / `composer-react-transcript-root`) doesn't walk the Explorer tree on every tick.
+- [ ] **Pre-JPEG viewport dedup + `dirty_rect` on `app_screenshot`**: Hash raw RGBA pixels (`xxh3`) + geometry/window key *before* JPEG quantization (DeskDive's `ObserveToken`). When `since_revision` / `skip_if_unchanged` matches, skip JPEG encode and return `{ "unchanged": true }`. Otherwise compute a coarse `256×160` luma grid (`FrameSignature` / `FrameGate`) to emit `dirty_rect` and `os_delta`, letting the agent know *where* pixels changed before paying for `image_understand`.
+- [ ] **Caret-blink-immune ROI verification (`compare_roi`)**: Upgrade `app_click` / `app_batch` post-action verification (today `changedUnknown: true` whenever UIA lacks `value`/`focused`/`toggleState` on canvases, Electron, Qt, or games). Compare before/after pixels in the target rect with a ±3 per-channel noise floor, reject `CursorFlickerOnly` (single contiguous vertical stroke ≤4 px wide, 8–64 px tall, ≥4:1 aspect, ≥75% density), and fall back to window-level `dirty_rect` to distinguish `"meaningful_change"`, `"cursor_flicker_only"`, `"changed_outside_target"`, and `"unchanged"`.
+- [ ] **Post-action observation piggybacking (`return_dump` / `return_screenshot`)**: Mirror DeskDive's `return_observation` and workflow `checkpoints` on `app_batch` (and `app_click`) so multi-step runs return a delta dump or screenshot in the same tool call instead of requiring a follow-up observe round-trip.
+- [ ] **Out-of-process UIA helper blueprint**: DeskDive (`src/desktop/semantic/uia.rs`, `src/subprocess/windows.rs`) spawns a self-invoking helper (`--deskdive-uia-helper`) inside a suspended Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) with bounded stdin/stdout JSON. Note their real-world timing: multi-monitor Windows UIA walks take 250–300 ms, so the Windows helper timeout is `1500 ms` rather than `250 ms`.
+- [ ] **HUD exclusion & physical takeover**: Keep `app_hud` excluded from capture frames (`WDA_EXCLUDEFROMCAPTURE`) and consider pausing automation immediately on physical mouse/keyboard input past a deadband when opt-in mouse sharing is added.
+
+Keep out of scope from DeskDive: full-desktop normalized coordinates / 16-tile `ObservationViewport` projection (our HWND-targeted `xw,yw` + UIA `runtimeId`/`InvokePattern` is simpler and more reliable for native apps), resident daemon / IPC v2, and the 5-role inference router.
+
+### Electron / Cursor Notes
+
+Smoke-tested on live `Cursor.exe` (`Chrome_WidgetWin_1`) via `tanit-cli assistant app-inspect dump`. Detailed agent skill lives in `dist/data/tanit-skills/cursor/SKILL.md`.
+
+- **No CDP needed**: UIA exposes the full Chromium DOM (`frameworkId: "Chrome"`, `Document id="RootWebArea"`).
+- **Use `limit >= 500`**: Electron workbenches have ~260+ nodes (Explorer, editor tabs, terminal) before the right-hand chat composer; default LLM `limit: 160` truncates before the chat box.
+- **Avoid `base-ui-*` `automationId`s**: React generates ephemeral IDs per mount; match by `className` substring (`aislash-editor-input`, `ui-prompt-input-submit-button`, `composer-react-transcript-root`).
+- **Idle / finish detection**: Poll `since_revision` and watch `ui-prompt-input-submit-button` `name` (leaves `"Stop"` / `"Cancel"` back to `"Start voice chat"` / `"Send"`) + `Chat transcript` trailing `Text` stability and turn footer buttons (`"Copy message"`, `"Fork chat"`, `"Reply"`).
+
 ## Earlier agent-run notes
 
 Captured after the first round of live LLM agent runs (Notepad, Chrome, Calculator). Ordered by expected impact, not by effort. Re-evaluate before adding more LLM-facing tools. Current work is listed in [Todos, redesign, and adjustments](#todos-redesign-and-adjustments).

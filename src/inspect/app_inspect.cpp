@@ -807,6 +807,26 @@ bool dump_windows_impl(const Query& query, std::vector<WindowDump>& out, std::st
     for (HWND hwnd : candidates) {
         WindowDump wd;
         if (dump_one_window(uia.p, hwnd, query, wd) && wd.hwnd) {
+            // Chromium / Electron windows lazily enable their renderer UIA tree
+            // on the first UIA query, returning only Win32 titlebar chrome on a
+            // cold dump. Retry once after a short settle so callers see the DOM.
+            const bool looks_cold_chromium =
+                wd.elements.size() <= 5 &&
+                !wd.elements.empty() &&
+                wd.elements.front().class_name == L"Chrome_WidgetWin_1" &&
+                std::none_of(wd.elements.begin(), wd.elements.end(), [](const ElementInfo& e) {
+                    return e.framework_id == L"Chrome";
+                });
+            if (looks_cold_chromium) {
+                logger::info("app-inspect phase=chromium_wakeup_retry hwnd="
+                             + std::to_string(reinterpret_cast<std::uintptr_t>(hwnd)));
+                ::Sleep(250);
+                WindowDump retry_wd;
+                if (dump_one_window(uia.p, hwnd, query, retry_wd) && retry_wd.hwnd &&
+                    retry_wd.elements.size() > wd.elements.size()) {
+                    wd = std::move(retry_wd);
+                }
+            }
             if (lower(query.view) == L"clickable")
                 apply_clickable_view(wd);
             out.push_back(std::move(wd));
