@@ -453,7 +453,6 @@ bool move_mouse(int x, int y, std::string& err) {
         in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
         ::SendInput(1, &in, sizeof(INPUT));
     }
-    app_hud::note_pointer(x, y);
     return true;
 }
 
@@ -541,7 +540,6 @@ bool click_point(int x, int y, const std::wstring& button, int count, bool virtu
             ::PostMessageW(hwnd, down_msg, down_wparam, lp);
             ::PostMessageW(hwnd, up_msg, 0, lp);
         }
-        app_hud::note_pointer(x, y);
         return true;
     }
     if (hwnd) {
@@ -572,7 +570,6 @@ bool click_point(int x, int y, const std::wstring& button, int count, bool virtu
         err = winerr("SendInput(click)");
         return false;
     }
-    app_hud::note_pointer(x, y);
     return true;
 }
 

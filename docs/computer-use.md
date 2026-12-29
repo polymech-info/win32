@@ -12,7 +12,7 @@ The implementation is split into reusable library code under `packages/win32/src
 - `app_inspect.*`: UI Automation window/element scanning and cropped JPEG screenshots.
 - `app_use.*`: app launch, activation, mouse, keyboard, hotkeys, clipboard, coordinate scaling.
 - `app_batch.*`: JSON action sequences that run in one process with per-step delays and wait/poll steps.
-- `app_hud.*`: opt-in desktop overlay that shows who is controlling the session, the pointer marker, and the current target border.
+- `app_hud.*`: desktop overlay that shows who is controlling the session and the current target border.
 
 Use `app-inspect` before using coordinates. Native apps often move across monitors, show first-run screens, or expose useful UIA elements that are more reliable than guessed positions.
 
@@ -275,7 +275,7 @@ dist\win-x64\tanit-cli.exe assistant app-use click --x 300 --y 240 --hud --json
 dist\win-x64\tanit-cli.exe assistant app-use batch --file .\scratch\steps.json --hud --hud-label "controlled by Tanit" --json
 ```
 
-CLI `--hud` is opt-in. The overlay reuses the existing desktop painters: an `OverlayHud` pill (`controlled by Tanit` by default), a click-through pointer marker, and a `HighlightOverlay` border around the current selector target. `PM_APP_USE_HUD=1` enables the same overlay. LLM computer-use actions show the overlay by default; pass `hud: false` to hide it, and optional `hud_label` to change the pill text.
+CLI `--hud` is opt-in. The overlay reuses the existing desktop painters: an `OverlayHud` pill (`controlled by Tanit` by default) and a `HighlightOverlay` border around the current selector target. `PM_APP_USE_HUD=1` enables the same overlay. LLM computer-use actions show the overlay by default; pass `hud: false` to hide it, and optional `hud_label` to change the pill text.
 
 ## Batch Actions
 
@@ -622,7 +622,7 @@ Do not drop `automationId`, `className`, `value`, cell probing, or window-relati
 - [x] Toggle checks every HRESULT, treats indeterminate as neither on nor off, and fails if the final state is not the requested one.
 - [x] Markdown dumps keep Unicode and truncate on a character boundary.
 - [x] Element indexes are unique within a window dump.
-- [x] Feedback overlay: CLI `--hud` / `PM_APP_USE_HUD=1` is opt-in. LLM computer-use actions show `controlled by Tanit`, a pointer marker, and a selector target border by default; `hud: false` hides it.
+- [x] Feedback overlay: CLI `--hud` / `PM_APP_USE_HUD=1` is opt-in. LLM computer-use actions show `controlled by Tanit` and a selector target border by default; `hud: false` hides it.
 - [x] Stable identity: dumps include UIA `runtimeId` plus `processStart`. The existing `ref` (`ControlType:name_hash:automation_id_hash:nth`) stays unchanged. A supplied `runtimeId` is an exact match.
 - [x] Inspect geometry: dump/screenshot paths apply a `PER_MONITOR_AWARE_V2` thread scope. Coordinates stay physical pixels.
 - [x] Maximized windows: `frameRect` reports `DWMWA_EXTENDED_FRAME_BOUNDS`. `rect` / `xw` / `yw` stay on `GetWindowRect`.

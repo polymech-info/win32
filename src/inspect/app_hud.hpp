@@ -19,7 +19,6 @@ void end();
 void set_status(std::string detail_utf8);
 void set_target(const RECT& screen_rect);
 void clear_target();
-void note_pointer(int x, int y);
 
 class Session {
 public:

@@ -1,5 +1,4 @@
 #include "app_inspect.hpp"
-#include "logging/logger.h"
 #include "process/process_helpers.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -515,10 +514,6 @@ bool dump_one_window(IUIAutomation* uia, HWND hwnd, const Query& query, WindowDu
     DWORD pid = 0;
     std::wstring title, process;
     if (!matches_query(hwnd, query, pid, title, process)) return false;
-    const std::string window_log =
-        " pid=" + std::to_string(pid)
-        + " hwnd=" + std::to_string(reinterpret_cast<std::uintptr_t>(hwnd));
-    logger::info("app-inspect phase=window_start" + window_log);
 
     out.pid = pid;
     out.hwnd = hwnd;
@@ -529,10 +524,8 @@ bool dump_one_window(IUIAutomation* uia, HWND hwnd, const Query& query, WindowDu
     out.frame_rect = frame_rect_of(hwnd, out.rect);
 
     ComPtr<IUIAutomationElement> root;
-    logger::info("app-inspect phase=element_from_handle_start" + window_log);
     if (FAILED(uia->ElementFromHandle(hwnd, root.addr())) || !root)
         return true;
-    logger::info("app-inspect phase=element_from_handle_done" + window_log);
 
     ComPtr<IUIAutomationTreeWalker> walker;
     if (FAILED(uia->get_ControlViewWalker(walker.addr())) || !walker)
@@ -540,11 +533,9 @@ bool dump_one_window(IUIAutomation* uia, HWND hwnd, const Query& query, WindowDu
 
     const int limit = query.limit > 0 ? query.limit : 500;
     const bool skip_values = lower(query.view) == L"clickable";
-    logger::info("app-inspect phase=find_all_start" + window_log);
     std::vector<IUIAutomationElement*> stack;
     root->AddRef();
     stack.push_back(root.p);
-    int visited = 0;
     while (!stack.empty()) {
         IUIAutomationElement* raw = stack.back();
         stack.pop_back();
@@ -554,15 +545,10 @@ bool dump_one_window(IUIAutomation* uia, HWND hwnd, const Query& query, WindowDu
             out.truncated = true;
             break;
         }
-        if (visited == 0 || visited % 25 == 0)
-            logger::info("app-inspect phase=read_elements" + window_log
-                         + " index=" + std::to_string(visited)
-                         + " kept=" + std::to_string(out.elements.size()));
         ElementInfo info = read_element(el.p, hwnd, pid, process, title,
                                         static_cast<int>(out.elements.size()), skip_values);
         if (useful_element(info))
             out.elements.push_back(std::move(info));
-        ++visited;
 
         std::vector<IUIAutomationElement*> children;
         ComPtr<IUIAutomationElement> child;
@@ -583,15 +569,11 @@ bool dump_one_window(IUIAutomation* uia, HWND hwnd, const Query& query, WindowDu
     }
     for (IUIAutomationElement* leftover : stack)
         leftover->Release();
-    logger::info("app-inspect phase=find_all_done" + window_log
-                 + " elements=" + std::to_string(visited));
     append_child_hwnd_elements(uia, out, query);
     if (query.probe_cells)
         append_point_probe_elements(uia, out, query);
     if (static_cast<int>(out.elements.size()) >= limit)
         out.truncated = true;
-    logger::info("app-inspect phase=window_done" + window_log
-                 + " kept=" + std::to_string(out.elements.size()));
     return true;
 }
 
@@ -802,8 +784,6 @@ bool dump_windows_impl(const Query& query, std::vector<WindowDump>& out, std::st
     if (FAILED(hr) || !uia) { err = hresult_error("CoCreateInstance(CUIAutomation)", hr); return false; }
 
     const auto candidates = candidate_windows(query);
-    logger::info("app-inspect phase=dump_start candidates="
-                 + std::to_string(candidates.size()));
     for (HWND hwnd : candidates) {
         WindowDump wd;
         if (dump_one_window(uia.p, hwnd, query, wd) && wd.hwnd) {
@@ -818,8 +798,6 @@ bool dump_windows_impl(const Query& query, std::vector<WindowDump>& out, std::st
                     return e.framework_id == L"Chrome";
                 });
             if (looks_cold_chromium) {
-                logger::info("app-inspect phase=chromium_wakeup_retry hwnd="
-                             + std::to_string(reinterpret_cast<std::uintptr_t>(hwnd)));
                 ::Sleep(250);
                 WindowDump retry_wd;
                 if (dump_one_window(uia.p, hwnd, query, retry_wd) && retry_wd.hwnd &&
@@ -832,7 +810,6 @@ bool dump_windows_impl(const Query& query, std::vector<WindowDump>& out, std::st
             out.push_back(std::move(wd));
         }
     }
-    logger::info("app-inspect phase=dump_done windows=" + std::to_string(out.size()));
     return true;
 }
 

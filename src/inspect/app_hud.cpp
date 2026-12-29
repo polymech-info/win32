@@ -16,10 +16,8 @@
 namespace media::assistant::app_hud {
 namespace {
 
-constexpr wchar_t kMouseClass[] = L"PmAppUseMouseHud";
 constexpr UINT kTickMsg = WM_APP + 0x71;
 constexpr UINT_PTR kTickTimer = 1;
-constexpr int kMouseSize = 28;
 constexpr DWORD kReadyTimeoutMs = 2000;
 constexpr int kMaxDrain = 32;
 
@@ -37,8 +35,6 @@ std::string g_label = "controlled by Tanit";
 std::string g_status;
 RECT g_target{};
 bool g_has_target = false;
-POINT g_pointer{};
-bool g_has_pointer = false;
 bool g_started_ok = false;
 
 HWND g_thread_hwnd = nullptr;
@@ -46,79 +42,13 @@ std::thread g_thread;
 HANDLE g_ready = nullptr;
 HANDLE g_stop = nullptr;
 media::win::HighlightOverlay g_border;
-HWND g_mouse = nullptr;
 media::win::OverlayJob* g_pill = nullptr;
-POINT g_last_mouse{};
-bool g_mouse_placed = false;
 RECT g_last_target{};
 bool g_target_shown = false;
 
 void exclude_from_capture(HWND hwnd) {
     if (hwnd)
         ::SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-}
-
-LRESULT CALLBACK mouse_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    switch (msg) {
-    case WM_NCHITTEST:
-        return HTTRANSPARENT;
-    case WM_PAINT: {
-        PAINTSTRUCT ps{};
-        HDC hdc = ::BeginPaint(hwnd, &ps);
-        RECT rc{};
-        ::GetClientRect(hwnd, &rc);
-        HBRUSH clear = ::CreateSolidBrush(RGB(1, 2, 3));
-        ::FillRect(hdc, &rc, clear);
-        ::DeleteObject(clear);
-        HPEN pen = ::CreatePen(PS_SOLID, 2, RGB(0x33, 0xC8, 0xFF));
-        HGDIOBJ old_pen = ::SelectObject(hdc, pen);
-        HGDIOBJ old_br = ::SelectObject(hdc, ::GetStockObject(NULL_BRUSH));
-        ::Ellipse(hdc, 3, 3, rc.right - 3, rc.bottom - 3);
-        ::MoveToEx(hdc, rc.right / 2, 1, nullptr);
-        ::LineTo(hdc, rc.right / 2, rc.bottom - 1);
-        ::MoveToEx(hdc, 1, rc.bottom / 2, nullptr);
-        ::LineTo(hdc, rc.right - 1, rc.bottom / 2);
-        ::SelectObject(hdc, old_br);
-        ::SelectObject(hdc, old_pen);
-        ::DeleteObject(pen);
-        ::EndPaint(hwnd, &ps);
-        return 0;
-    }
-    default:
-        break;
-    }
-    return ::DefWindowProcW(hwnd, msg, wp, lp);
-}
-
-void ensure_mouse_class() {
-    static bool registered = false;
-    if (registered) return;
-    WNDCLASSEXW wc{};
-    wc.cbSize = sizeof(wc);
-    wc.lpfnWndProc = mouse_proc;
-    wc.hInstance = ::GetModuleHandleW(nullptr);
-    wc.lpszClassName = kMouseClass;
-    wc.hCursor = ::LoadCursor(nullptr, IDC_ARROW);
-    ::RegisterClassExW(&wc);
-    registered = true;
-}
-
-void hide_mouse() {
-    if (g_mouse)
-        ::ShowWindow(g_mouse, SW_HIDE);
-    g_mouse_placed = false;
-}
-
-void place_mouse(POINT pt) {
-    if (!g_mouse) return;
-    if (g_mouse_placed && g_last_mouse.x == pt.x && g_last_mouse.y == pt.y)
-        return;
-    ::SetWindowPos(g_mouse, HWND_TOPMOST,
-                   pt.x - kMouseSize / 2, pt.y - kMouseSize / 2,
-                   kMouseSize, kMouseSize,
-                   SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    g_last_mouse = pt;
-    g_mouse_placed = true;
 }
 
 void apply_target() {
@@ -162,18 +92,6 @@ void apply_status() {
 }
 
 void tick() {
-    POINT pt{};
-    bool has_pointer = false;
-    {
-        std::lock_guard<std::mutex> lock(g_mu);
-        has_pointer = g_has_pointer;
-        if (has_pointer) pt = g_pointer;
-    }
-    if (!has_pointer && !::GetCursorPos(&pt)) {
-        hide_mouse();
-    } else {
-        place_mouse(pt);
-    }
     apply_target();
     apply_status();
 }
@@ -191,14 +109,9 @@ LRESULT CALLBACK thread_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 void destroy_painters() {
-    if (g_mouse) {
-        ::DestroyWindow(g_mouse);
-        g_mouse = nullptr;
-    }
     g_border.destroy();
     delete g_pill;
     g_pill = nullptr;
-    g_mouse_placed = false;
     g_target_shown = false;
 }
 
@@ -224,19 +137,6 @@ void thread_main(HANDLE ready, HANDLE stop) {
         ok = g_border.create(border);
         if (ok)
             exclude_from_capture(g_border.hwnd());
-    }
-    if (ok) {
-        ensure_mouse_class();
-        g_mouse = ::CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-            kMouseClass, L"", WS_POPUP,
-            0, 0, kMouseSize, kMouseSize, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
-        if (g_mouse) {
-            ::SetLayeredWindowAttributes(g_mouse, RGB(1, 2, 3), 230, LWA_COLORKEY | LWA_ALPHA);
-            exclude_from_capture(g_mouse);
-        } else {
-            ok = false;
-        }
     }
     if (ok) {
         std::string label;
@@ -313,7 +213,6 @@ void reset_session_state_locked() {
     g_label = g_default_label;
     g_status.clear();
     g_has_target = false;
-    g_has_pointer = false;
     g_started_ok = false;
 }
 
@@ -438,16 +337,6 @@ void clear_target() {
     {
         std::lock_guard<std::mutex> lock(g_mu);
         g_has_target = false;
-    }
-    post_tick();
-}
-
-void note_pointer(int x, int y) {
-    if (!enabled()) return;
-    {
-        std::lock_guard<std::mutex> lock(g_mu);
-        g_pointer = POINT{x, y};
-        g_has_pointer = true;
     }
     post_tick();
 }
