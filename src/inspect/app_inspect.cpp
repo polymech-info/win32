@@ -15,6 +15,8 @@
 #include <oleauto.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cwctype>
 #include <cstdint>
 #include <set>
@@ -1645,6 +1647,268 @@ bool point_hits_element(const ElementInfo& element, int x, int y, std::string& e
     }
     err = "click point is covered or no longer lands on the target";
     return false;
+}
+
+namespace {
+
+long long rect_area_clamped(const RECT& r) noexcept {
+    const long long w = static_cast<long long>(r.right) - static_cast<long long>(r.left);
+    const long long h = static_cast<long long>(r.bottom) - static_cast<long long>(r.top);
+    if (w <= 0 || h <= 0) return 0;
+    return w * h;
+}
+
+long long dist_sq_point_to_rect(POINT pt, const RECT& r) noexcept {
+    if (r.right <= r.left || r.bottom <= r.top) return 0x3FFFFFFFFFFFFFFFLL;
+    const long long dx = pt.x < r.left ? static_cast<long long>(r.left - pt.x)
+                       : (pt.x >= r.right ? static_cast<long long>(pt.x - (r.right - 1)) : 0LL);
+    const long long dy = pt.y < r.top ? static_cast<long long>(r.top - pt.y)
+                       : (pt.y >= r.bottom ? static_cast<long long>(pt.y - (r.bottom - 1)) : 0LL);
+    return dx * dx + dy * dy;
+}
+
+bool belongs_to_target(HWND hit_hwnd, HWND target_root, DWORD target_pid) noexcept {
+    if (!target_root) return true;
+    if (!hit_hwnd) return false;
+    if (same_root_window(hit_hwnd, target_root)) return true;
+    if (target_pid != 0) {
+        DWORD hit_pid = 0;
+        ::GetWindowThreadProcessId(hit_hwnd, &hit_pid);
+        if (hit_pid == target_pid) return true;
+    }
+    return false;
+}
+
+TapProbeElement read_tap_element(IUIAutomationElement* el) {
+    TapProbeElement out;
+    if (!el) return out;
+
+    CONTROLTYPEID ct = 0;
+    el->get_CurrentControlType(&ct);
+    out.control_type = control_type_name(ct);
+
+    { Bstr b; if (SUCCEEDED(el->get_CurrentName(b.addr()))) out.name = b.str(); }
+
+    BOOL enabled = FALSE;
+    BOOL offscreen = FALSE;
+    BOOL focusable = FALSE;
+    BOOL is_password = FALSE;
+    el->get_CurrentIsEnabled(&enabled);
+    el->get_CurrentIsOffscreen(&offscreen);
+    el->get_CurrentIsKeyboardFocusable(&focusable);
+    const HRESULT pw_hr = el->get_CurrentIsPassword(&is_password);
+    out.enabled = enabled != FALSE;
+    out.offscreen = offscreen != FALSE;
+    out.keyboard_focusable = focusable != FALSE;
+    out.password = FAILED(pw_hr) || is_password != FALSE;
+
+    RECT r{};
+    if (SUCCEEDED(el->get_CurrentBoundingRectangle(&r)))
+        out.rect = rect_from(r);
+
+    POINT cp{};
+    BOOL got_cp = FALSE;
+    if (SUCCEEDED(el->GetClickablePoint(&cp, &got_cp)) && got_cp) {
+        out.has_clickable_point = true;
+        out.clickable_x = cp.x;
+        out.clickable_y = cp.y;
+    }
+
+    out.has_invoke = bool_property(el, UIA_IsInvokePatternAvailablePropertyId);
+    out.has_toggle = bool_property(el, UIA_IsTogglePatternAvailablePropertyId);
+    out.has_selection_item = bool_property(el, UIA_IsSelectionItemPatternAvailablePropertyId);
+    out.has_expand_collapse = bool_property(el, UIA_IsExpandCollapsePatternAvailablePropertyId);
+    out.has_value = bool_property(el, UIA_IsValuePatternAvailablePropertyId);
+    out.has_text = bool_property(el, UIA_IsTextPatternAvailablePropertyId);
+    return out;
+}
+
+bool is_direct_stop_element(const TapProbeElement& e) {
+    if (!e.enabled || e.offscreen || e.rect.w <= 0 || e.rect.h <= 0) return false;
+    const std::wstring ct = compact_control_type(e.control_type);
+    if (ct == L"edit" || ct == L"document" || ct == L"richedit") return true;
+    if (ct == L"button" || ct == L"splitbutton" || ct == L"hyperlink" || ct == L"tabitem" ||
+        ct == L"radiobutton" || ct == L"checkbox" || ct == L"menuitem" || ct == L"switch" ||
+        ct == L"combobox" || ct == L"listitem" || ct == L"treeitem")
+        return true;
+    return e.has_invoke || e.has_toggle || e.has_selection_item || e.has_expand_collapse || e.has_value;
+}
+
+ComPtr<IUIAutomationElement> descend_to_point_bounded(
+    IUIAutomationTreeWalker* walker,
+    IUIAutomationElement* start,
+    POINT pt,
+    std::chrono::steady_clock::time_point deadline)
+{
+    ComPtr<IUIAutomationElement> cur;
+    if (!start) return cur;
+    start->AddRef();
+    cur.p = start;
+    if (!walker) return cur;
+
+    for (int depth = 0; depth < 36; ++depth) {
+        if (std::chrono::steady_clock::now() >= deadline) break;
+        ComPtr<IUIAutomationElement> child;
+        if (FAILED(walker->GetFirstChildElement(cur.p, child.addr())) || !child) break;
+
+        ComPtr<IUIAutomationElement> best;
+        long long best_area = 0x3FFFFFFFFFFFFFFFLL;
+        int siblings = 0;
+        while (child && siblings < 160) {
+            ++siblings;
+            RECT rr{};
+            if (SUCCEEDED(child->get_CurrentBoundingRectangle(&rr)) && ::PtInRect(&rr, pt)) {
+                const long long area = rect_area_clamped(rr);
+                if (area > 0 && area < best_area) {
+                    best.reset();
+                    child->AddRef();
+                    best.p = child.p;
+                    best_area = area;
+                }
+            }
+            ComPtr<IUIAutomationElement> next;
+            if (FAILED(walker->GetNextSiblingElement(child.p, next.addr()))) break;
+            child = std::move(next);
+        }
+        if (!best) break;
+        cur = std::move(best);
+    }
+    return cur;
+}
+
+} // namespace
+
+bool probe_tap_neighborhood(int x,
+                            int y,
+                            HWND target_hwnd,
+                            int radius_px,
+                            TapProbeResult& out,
+                            int max_ms)
+{
+    out = TapProbeResult{};
+    if (radius_px <= 0) return false;
+
+    ThreadDpiPerMonitorScope dpi_scope;
+    ComInit ci;
+    if (!ci.ok()) return false;
+
+    ComPtr<IUIAutomation> uia;
+    if (FAILED(::CoCreateInstance(__uuidof(CUIAutomation), nullptr,
+                                  CLSCTX_INPROC_SERVER, __uuidof(IUIAutomation),
+                                  reinterpret_cast<void**>(uia.addr()))) || !uia)
+        return false;
+
+    ComPtr<IUIAutomationTreeWalker> raw_walker;
+    uia->get_RawViewWalker(raw_walker.addr());
+    ComPtr<IUIAutomationTreeWalker> ctrl_walker;
+    uia->get_ControlViewWalker(ctrl_walker.addr());
+
+    HWND target_root = target_hwnd ? root_of(target_hwnd) : nullptr;
+    DWORD target_pid = 0;
+    if (target_root)
+        ::GetWindowThreadProcessId(target_root, &target_pid);
+
+    const auto deadline = std::chrono::steady_clock::now()
+                        + std::chrono::milliseconds(std::clamp(max_ms, 5, 150));
+    const long long max_dist_sq = static_cast<long long>(radius_px) * static_cast<long long>(radius_px);
+    const POINT center{x, y};
+
+    auto rect_already_seen = [&](const Rect& r) {
+        for (const auto& e : out.nearby) {
+            if (e.rect.x == r.x && e.rect.y == r.y && e.rect.w == r.w && e.rect.h == r.h)
+                return true;
+        }
+        return false;
+    };
+
+    auto point_in_seen = [&](POINT p) {
+        for (const auto& e : out.nearby) {
+            if (e.rect.w > 0 && e.rect.h > 0 &&
+                p.x >= e.rect.x && p.x < e.rect.x + e.rect.w &&
+                p.y >= e.rect.y && p.y < e.rect.y + e.rect.h)
+                return true;
+        }
+        return false;
+    };
+
+    ComPtr<IUIAutomationElement> center_leaf;
+    if (belongs_to_target(::WindowFromPoint(center), target_root, target_pid)) {
+        ComPtr<IUIAutomationElement> hit;
+        if (SUCCEEDED(uia->ElementFromPoint(center, hit.addr())) && hit) {
+            center_leaf = descend_to_point_bounded(raw_walker.p, hit.p, center, deadline);
+            if (center_leaf) {
+                out.direct = read_tap_element(center_leaf.p);
+                out.has_direct = true;
+                if (is_direct_stop_element(out.direct))
+                    return true;
+            }
+        }
+    }
+
+    // 1) Fast local child scan on the container (or its parent if leaf has no children).
+    auto scan_children = [&](IUIAutomationElement* container) {
+        if (!container || !ctrl_walker) return;
+        ComPtr<IUIAutomationElement> child;
+        if (FAILED(ctrl_walker->GetFirstChildElement(container, child.addr())) || !child) return;
+        int visited = 0;
+        while (child && visited < 48) {
+            if (std::chrono::steady_clock::now() >= deadline) break;
+            ++visited;
+            RECT rr{};
+            if (SUCCEEDED(child->get_CurrentBoundingRectangle(&rr)) &&
+                dist_sq_point_to_rect(center, rr) <= max_dist_sq) {
+                const Rect candidate_rect = rect_from(rr);
+                if (!rect_already_seen(candidate_rect)) {
+                    const POINT mid{candidate_rect.x + candidate_rect.w / 2,
+                                    candidate_rect.y + candidate_rect.h / 2};
+                    if (belongs_to_target(::WindowFromPoint(mid), target_root, target_pid))
+                        out.nearby.push_back(read_tap_element(child.p));
+                }
+            }
+            ComPtr<IUIAutomationElement> next;
+            if (FAILED(ctrl_walker->GetNextSiblingElement(child.p, next.addr()))) break;
+            child = std::move(next);
+        }
+    };
+
+    if (center_leaf && ctrl_walker) {
+        scan_children(center_leaf.p);
+        if (out.nearby.empty() && std::chrono::steady_clock::now() < deadline) {
+            ComPtr<IUIAutomationElement> parent;
+            if (SUCCEEDED(ctrl_walker->GetParentElement(center_leaf.p, parent.addr())) && parent)
+                scan_children(parent.p);
+        }
+    }
+
+    // 2) Compact 12-point ring probe (inner cardinal + outer 8-way) for sibling panes,
+    //    titlebar buttons, and nested Chrome/Electron DOM elements.
+    const int r = radius_px;
+    const int r2 = std::max(4, radius_px / 2);
+    const int diag = std::max(4, static_cast<int>(std::lround(static_cast<double>(r) * 0.7071)));
+    const POINT offsets[] = {
+        {0, -r2}, {r2, 0}, {0, r2}, {-r2, 0},
+        {0, -r},  {diag, -diag}, {r, 0}, {diag, diag},
+        {0, r},   {-diag, diag}, {-r, 0}, {-diag, -diag},
+    };
+
+    for (const POINT off : offsets) {
+        if (std::chrono::steady_clock::now() >= deadline) break;
+        const POINT sample{x + off.x, y + off.y};
+        if (point_in_seen(sample)) continue;
+        if (!belongs_to_target(::WindowFromPoint(sample), target_root, target_pid)) continue;
+        ComPtr<IUIAutomationElement> hit;
+        if (FAILED(uia->ElementFromPoint(sample, hit.addr())) || !hit) continue;
+        ComPtr<IUIAutomationElement> leaf = descend_to_point_bounded(raw_walker.p, hit.p, sample, deadline);
+        if (!leaf) continue;
+        RECT rr{};
+        if (FAILED(leaf->get_CurrentBoundingRectangle(&rr))) continue;
+        if (dist_sq_point_to_rect(center, rr) > max_dist_sq) continue;
+        const Rect candidate_rect = rect_from(rr);
+        if (rect_already_seen(candidate_rect)) continue;
+        out.nearby.push_back(read_tap_element(leaf.p));
+    }
+
+    return out.has_direct || !out.nearby.empty();
 }
 
 } // namespace app_inspect

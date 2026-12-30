@@ -138,4 +138,40 @@ bool invoke_element(const Query& query,
 /// True when ElementFromPoint at (x,y), walking parents, still lands on @p element.
 bool point_hits_element(const ElementInfo& element, int x, int y, std::string& err);
 
+/// Lightweight UIA element observation for remote tap auto-correction.
+struct TapProbeElement {
+    std::wstring control_type;
+    std::wstring name;
+    Rect rect;
+    bool has_clickable_point = false;
+    int clickable_x = 0;
+    int clickable_y = 0;
+    bool enabled = false;
+    bool offscreen = false;
+    bool keyboard_focusable = false;
+    bool password = false;
+    bool has_invoke = false;
+    bool has_toggle = false;
+    bool has_selection_item = false;
+    bool has_expand_collapse = false;
+    bool has_value = false;
+    bool has_text = false;
+};
+
+struct TapProbeResult {
+    bool has_direct = false;
+    TapProbeElement direct;
+    std::vector<TapProbeElement> nearby;
+};
+
+/// Fast, time-bounded UIA probe around screen point (x, y) for tap snapping.
+/// Checks the deepest element under (x, y) and, when non-interactive, samples
+/// nearby children and a compact ring within @p radius_px (budgeted to ~max_ms).
+bool probe_tap_neighborhood(int x,
+                            int y,
+                            HWND target_hwnd,
+                            int radius_px,
+                            TapProbeResult& out,
+                            int max_ms = 35);
+
 } // namespace media::assistant::app_inspect
