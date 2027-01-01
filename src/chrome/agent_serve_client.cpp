@@ -2141,6 +2141,42 @@ nlohmann::json handle_chrome_chat(const nlohmann::json& message)
             return forward_agent_json(message, L"GET", L"/v1/chat/credit", {});
         if (method == "listChatSessions")
             return forward_agent_json(message, L"GET", L"/v1/chat/sessions", {});
+        if (method == "searchChatSessions") {
+            const std::string query = message.value("query", message.value("q", std::string{}));
+            const int limit = message.value("limit", 40);
+            std::string encoded;
+            encoded.reserve(query.size() * 3);
+            for (unsigned char c : query) {
+                if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+                    encoded.push_back(static_cast<char>(c));
+                } else {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "%%%02X", c);
+                    encoded += buf;
+                }
+            }
+            const std::wstring path = L"/v1/chat/sessions/search?q=" + wide_from_utf8(encoded)
+                + L"&limit=" + std::to_wstring(limit);
+            return forward_agent_json(message, L"GET", path.c_str(), {});
+        }
+        if (method == "searchChatArtifacts") {
+            const std::string query = message.value("query", message.value("q", std::string{}));
+            const int limit = message.value("limit", 40);
+            std::string encoded;
+            encoded.reserve(query.size() * 3);
+            for (unsigned char c : query) {
+                if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+                    encoded.push_back(static_cast<char>(c));
+                } else {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "%%%02X", c);
+                    encoded += buf;
+                }
+            }
+            const std::wstring path = L"/v1/chat/artifacts/search?q=" + wide_from_utf8(encoded)
+                + L"&limit=" + std::to_wstring(limit);
+            return forward_agent_json(message, L"GET", path.c_str(), {});
+        }
         if (method == "loadChatSession") {
             const std::string id = message.value("id", std::string{});
             const std::wstring path = L"/v1/chat/session?id=" + wide_from_utf8(id);
